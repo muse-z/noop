@@ -21,6 +21,7 @@ import { accountEnv, claudeAuthArgs, onAccounts } from "./accounts";
 import { sharedSecrets } from "./secrets";
 import { slackDir } from "./slack";
 import { discordDir } from "./discord";
+import { startMirror } from "./herdr";
 
 export type Result = {
   status: "done" | "needs_decision" | "failed" | "delegated" | "waiting";
@@ -357,6 +358,10 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   mkdirSync(P("logs", "runs"), { recursive: true });
   // a measurement holds this host (backend/src/bench.ts): a new agent would run unpaused through it, so start after it
   while (leaseHeld()) await Bun.sleep(2000);
+  const tid = logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1];
+  // [herdr] enabled: a read-only view of this run in the owner's Herdr window; never throws, falls back to headless only
+  const mirror = startMirror({ cfg, cli, task: tid, cwd: existsSync(dir) ? dir : ROOT, env: { ...mcp.env, ...extraEnv },
+    log: (msg) => { console.error(`${tid ?? ""} ${msg}`); try { appendFileSync(P("logs", "herdr.log"), `${new Date().toISOString()} ${tid ?? ""} ${msg}\n`); } catch {} } });
   const input = promptStdin(prompt);
   const proc = Bun.spawn(scoped(prioritized(unshim(cmd), cfg), `${logFile.split("/").pop()!.replace(/\.log$/, "")}-${Date.now()}`), {
     cwd: existsSync(dir) ? dir : ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe",
@@ -366,9 +371,9 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   });
   input.done();
   if (mcp.file) void proc.exited.finally(() => { try { rmSync(mcp.file!, { force: true }); } catch {} });
-  const tid = logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1];
   if (tid) { agentProcs.set(tid, proc); try { registerAgent(tid, proc.pid); } catch {} }
   void proc.exited.then(() => {
+    setTimeout(() => mirror.end("exited"), 10_000).unref?.(); // only if the normal path below never got to it
     if (tid && agentProcs.get(tid) === proc) agentProcs.delete(tid);
     if (tid) try { unregisterAgent(tid, proc.pid); } catch {}
   });
@@ -430,6 +435,8 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
     }
     return line;
   };
+  // the [herdr] view gets each line after onLine's redactions
+  const mirrored = (line: string) => { const out = onLine(line); mirror.line(out); return out; };
   // the log exists from the start and grows with stdout, so a long or killed run still leaves its transcript;
   // a failed write only loses that early copy, the full log is written again at exit
   const logPart = (s: string, append = true) => {
@@ -446,7 +453,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
         const parts = buf.split("\n");
         buf = parts.pop()!;
         if (parts.length) {
-          const records = parts.map((line) => stripImages(onLine(line))).join("\n") + "\n";
+          const records = parts.map((line) => stripImages(mirrored(line))).join("\n") + "\n";
           all += records;
           if (log) logPart(records);
         }
@@ -456,7 +463,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
       }
       touch();
     }
-    if (lines && buf) all += stripImages(onLine(buf));
+    if (lines && buf) all += stripImages(mirrored(buf));
     return all;
   };
 
@@ -498,6 +505,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   clearTimeout(timer);
   clearInterval(watch);
   if (tid) agentActivity.delete(tid);
+  mirror.end(timedOut ? "stopped at the work limit" : stalled ? "stopped: no output" : code ? `exited with code ${code}` : "finished");
   writeFileSync(logFile, `$ ${cmd.join(" ")}\n(exit ${code})\n\n${raw}\n\n[stderr]\n${err}`);
   const response = resultText ?? assistantText;
   const blockedResult: Result = { status: "failed", summary: CLAUDE_PROMPT_BLOCKED };
