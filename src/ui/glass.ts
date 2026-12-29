@@ -186,6 +186,24 @@ export function clearComposerGlass(cornerRadius: number, active = false): ViewSt
 }
 
 /**
+ * What a form's system sheet draws over its own background. From iOS 26 a sheet below full height is Liquid Glass, which
+ * an opaque fill hides: only a wash goes over it, which keeps the page behind from reading through the fields. At full
+ * height, and on earlier iOS, the system's sheet is opaque, and so is this.
+ */
+export function sheetWash(full: boolean): ViewStyle {
+  return { backgroundColor: isLiquidIos && !full ? alpha(colors.popover, isDark() ? 0.6 : 0.5) : colors.popover };
+}
+
+/**
+ * The macOS window's base, behind the sidebar and around the floating pane: the color Liquid Glass gives the sidebar
+ * color, as a plain fill. A window-sized glass costs the window server a blur of the whole window on every frame.
+ */
+export const macWindowBase = (): string => (isLiquidMac ? (isDark() ? "#1b1d24" : "#fafafc") : colors.sidebar);
+
+/** The floating pane's fill on macOS, picked the same way from the page color under clear Liquid Glass. */
+export const macPaneFill = (): string => (isLiquidMac && isDark() ? "#1d1f25" : colors.background);
+
+/**
  * Nex-style specular edge for a floating desktop pane: brighter top/bottom specular light catch,
  * subtle side rim, and crisp dark outer hairline instead of a muddy flat border.
  */

@@ -9,13 +9,13 @@
  *   1. Human header (author, repo#number, clean title, authoritative verdict).
  *   2. Exception-only risk callout (Public API change or Performance regression — silent when clean).
  *   3. Private Noop internal review conclusion as clean readable prose (never boxed like a log console).
- *   4. Compact collapsible PR summary.
+ *   4. Compact collapsible PR summary, below that conclusion.
  *   5. One crisp inset-grouped Evidence card linking GitHub PR (with branch/diff stats tucked quietly here),
  *      linked Noop Tasks, private Markdown reports, open decision card, and quiet collapsed CI details.
  *   6. Concise "How we got here" timeline.
  *   7. Balanced single-row bottom action bar with numbered shortcuts (`1 / 2 / 3`) that never wraps.
  */
-import type { HeaderItem, InputRef, JSX, ViewStyle } from "nsh";
+import type { HeaderItem, InputRef, JSX, ViewRef, ViewStyle } from "nsh";
 import { cleanup, computed, effect, Image, Keyboard, keyboardFrame, keymap, List, openUrl, reduceMotion, safeArea, Scroll, signal, Storage, Text, untracked, View } from "nsh";
 import { Dialog, Input as BaseInput, Menu, Submenu, TextView } from "nsh/base";
 import type { MenuItem } from "nsh/desktop";
@@ -50,7 +50,9 @@ import {
   Button,
   CloseButton,
   colors,
-  composerGlass,
+  composerField,
+  composerRow,
+  controlMetrics,
   corner,
   duration,
   focusRing,
@@ -68,7 +70,7 @@ import {
   touch,
   usesFormSheet,
 } from "../ui";
-import { cleanTitle, createPrMerge, fieldBox, mergeLabel, prActionOn, prActionOnLabel, PrMergeDialog, prPending, sendPrAction, tellPrOp } from "./merge";
+import { cleanTitle, createPrMerge, fieldBox, fieldHint, markPrAction, mergeLabel, prActionOn, prActionOnLabel, prHeld, PrMergeDialog, prPending, sendPrAction, tellPrOp } from "./merge";
 
 export type PrsHubBridge = {
   prs: () => PrSnapshot;
@@ -98,6 +100,19 @@ function cleanProse(raw: string): string {
     .replace(/^[\s✅❌⚠️💡🟢🔴🟡]+/u, "")
     .replace(/`([^`]+)`/g, "$1")
     .trim();
+}
+
+/** A PR body without the "## Description" it opens with (GitHub templates do): the card it is shown in has that title. */
+export function descriptionBody(raw: string): string {
+  let rest = raw.trimStart();
+  // a template's leading comments, found by index: the text is anyone's, and a pattern over it could run for seconds
+  while (rest.startsWith("<!--")) {
+    const end = rest.indexOf("-->");
+    if (end < 0) break;
+    rest = rest.slice(end + 3).trimStart();
+  }
+  const title = /^#{1,6}[ \t]+(?:description|描述)[ \t]*(?:\r?\n|$)/i.exec(rest);
+  return (title ? rest.slice(title[0].length) : raw).trim();
 }
 
 function agoShort(iso: string | undefined): string {
@@ -236,7 +251,9 @@ function GithubAvatar(props: { login: string; avatarUrl?: string; size?: number 
 function PrMarkdown(props: { text: string; compact?: boolean; testID?: string }) {
   const fs = () => (props.compact ? 13.5 : 14);
   const lh = () => (props.compact ? 21 : 22);
-  const doc = () => parseHubMarkdown(props.text, true);
+  // Every push of the PR list makes new PR objects: parse again only when the text itself changed.
+  const text = computed(() => props.text);
+  const doc = computed(() => parseHubMarkdown(text(), true));
   return (
     <View testID={props.testID} style={{ width: "100%", maxWidth: "100%", minWidth: 0 }}>
       <TextView
@@ -247,11 +264,19 @@ function PrMarkdown(props: { text: string; compact?: boolean; testID?: string })
         onLinkPress={({ url }) => {
           if (/^(https?|mailto):/i.test(url)) void openUrl(url).catch(() => {});
         }}
+        classes={{ heading: "mt-2.5 first:mt-0" }}
         styles={{
           root: { width: "100%", minWidth: 0, gap: props.compact ? 7 : 9, fontSize: fs(), lineHeight: lh(), color: colors.text },
           code: { fontFamily: mono, fontSize: props.compact ? 12.5 : 13, color: colors.text, backgroundColor: alpha(colors.text, isDark() ? 0.12 : 0.065) },
           emphasis: { fontStyle: "normal", fontWeight: "600" },
           link: { color: colors.accent },
+          // A section of the card, below the PR's own title: the defaults (27, 20, 17) compete with it.
+          heading1: { fontSize: 17, lineHeight: 24 },
+          heading2: { fontSize: 15.5, lineHeight: 22 },
+          heading3: { fontSize: 14.5, lineHeight: 21 },
+          heading4: { fontSize: fs(), lineHeight: lh() },
+          heading5: { fontSize: fs(), lineHeight: lh() },
+          heading6: { fontSize: fs(), lineHeight: lh() },
         }}
       />
     </View>
@@ -311,9 +336,16 @@ function EvidenceRow(props: {
   );
 }
 
+/** How much of a long description shows before "Show more". */
+const DESC_PREVIEW = 320;
+/** A description this little longer than the preview shows in full: a button that reveals two lines is not worth a press. */
+const DESC_SLACK = 72;
+/** The preview's last lines fade out over this many points instead of being cut through. */
+const DESC_FADE = 72;
+
 const LAST_REPO_KEY = "noop.prs.lastRepo";
 const LAST_FILTER_KEY = "noop.prs.lastFilter";
-const VALID_FILTERS = new Set<PrFilter>(["ready", "merging", "conflicts", "stale_rc", "pending"]);
+const VALID_FILTERS = new Set<PrFilter>(["ready", "merging", "conflicts", "changes", "pending"]);
 let rememberedRepo = "";
 let rememberedFilter: PrFilter = "ready";
 /** What was typed for each PR and not sent: kept as its page closes, or as the detail moves beside the list. */
@@ -360,6 +392,15 @@ export function PrsPage(props: {
   const detailTab = signal<"overview" | "chat" | "details">("overview");
   const descExpanded = signal(false);
   const descHeight = signal(0);
+  const descLong = () => descHeight() > DESC_PREVIEW + DESC_SLACK;
+  const descHover = signal(false);
+  let descCard: ViewRef | undefined;
+  const toggleDescription = () => {
+    const open = !descExpanded();
+    descExpanded.set(open);
+    // Closing from the end of a long text: back to the card, not to whatever moves up into its place.
+    if (!open) descCard?.reveal({ vertical: "nearest", animated: false });
+  };
   const detailZoomed = signal(false);
   const zoomed = () => props.wide && detailZoomed();
   const ciExpanded = signal(true);
@@ -371,6 +412,7 @@ export function PrsPage(props: {
   // Embedded PR Task Chat & persistent bottom composer state
   const composerText = signal("");
   const composerFocused = signal(false);
+  const composerHeight = signal(66);
   const composerSending = signal(false);
   const activeChatTaskId = signal<string | null>(null);
   const taskHistory = signal<{ id: string; events: HubEvent[]; decisions: string[]; loading: boolean }>({
@@ -391,7 +433,8 @@ export function PrsPage(props: {
         savedRepo.set(v);
       }
     }).catch(() => {});
-    void Storage.getItem(LAST_FILTER_KEY).then((v) => {
+    void Storage.getItem(LAST_FILTER_KEY).then((saved) => {
+      const v = saved === "stale_rc" ? "changes" : saved; // its name before the list held every Request Changes
       if (!filterPicked && v && VALID_FILTERS.has(v as PrFilter)) {
         rememberedFilter = v as PrFilter;
         filter.set(v as PrFilter);
@@ -531,6 +574,7 @@ export function PrsPage(props: {
       detailTab.set("overview");
       descExpanded.set(false);
       descHeight.set(0);
+      descHover.set(false);
       ciExpanded.set(true);
       roundsExpanded.set(false);
       feedback.set(null);
@@ -628,7 +672,7 @@ export function PrsPage(props: {
   }
 
   async function runAction(pr: PrItem, action: PrActionKind, note = "") {
-    if (busyOp() || untracked(() => prActionOn(pr, action))) return;
+    if (busyOp() || untracked(() => prHeld(b, pr.id) || prActionOn(pr, action))) return;
     busyOp.set(action);
     feedback.set(null);
     try {
@@ -699,7 +743,7 @@ export function PrsPage(props: {
   }
 
   async function submitOverride(pr: PrItem) {
-    if (pendingKindOf(pr.id)) return;
+    if (untracked(() => prHeld(b, pr.id))) return;
     feedback.set(null);
     const status = untracked(overrideTarget);
     const reason = untracked(overrideReason).trim();
@@ -708,10 +752,12 @@ export function PrsPage(props: {
     overrideOpen.set(false);
     overrideReason.set("");
     b.onMarkPrOpPending?.(pr.id, "override");
+    const undoFix = dispatchFix ? markPrAction(pr, "fix_review") : null;
     try {
       const r = await b.api("POST", "/api/prs/override", { repo: pr.repo, number: pr.number, status, reason, dispatchFix });
       if (!r.ok) {
         b.onClearPrOpPending?.(pr.id);
+        undoFix?.();
         const err = String(r.data.error ?? L("Update failed.", "改判失败。"));
         feedback.set({ tone: "danger", text: err });
         b.onToast?.(err, "danger");
@@ -725,6 +771,7 @@ export function PrsPage(props: {
       }
     } catch (e) {
       b.onClearPrOpPending?.(pr.id);
+      undoFix?.();
       const err = e instanceof Error ? e.message : L("Update failed.", "改判失败。");
       feedback.set({ tone: "danger", text: err });
       b.onToast?.(err, "danger");
@@ -732,6 +779,7 @@ export function PrsPage(props: {
   }
 
   function openOverride(pr: PrItem) {
+    if (untracked(() => prHeld(b, pr.id))) return;
     if (usesFormSheet) Keyboard.dismiss(); // the composer's keyboard would cover the sheet
     overrideTarget.set(pr.reviewStatus === "approved" ? "changes_requested" : "approved");
     overrideReason.set("");
@@ -773,7 +821,7 @@ export function PrsPage(props: {
         else if (slot === 2) openOverride(pr);
         else if (slot === 3) detailTab.set("chat");
       } else {
-        if (slot === 1) void runAction(pr, "review");
+        if (slot === 1) { if (!untracked(() => prActionOn(pr, "fix_review"))) void runAction(pr, "review"); }
         else if (slot === 2) openOverride(pr);
         else if (slot === 3 && !pr.isDraft) merge.confirm(pr);
       }
@@ -796,6 +844,8 @@ export function PrsPage(props: {
   const prRow = (pr: () => PrItem) => {
     const isSel = () => props.wide && current()?.id === pr().id;
     const conflict = () => pr().mergeable === "CONFLICTING";
+    /** The author answered a Request Changes: the next step is the review's. */
+    const pushedSince = () => pr().reviewStatus === "changes_requested" && pr().reviewStale;
     const pendingOp = () => pendingKindOf(pr().id);
     const merging = () => pendingOp() === "merge";
     const overriding = () => pendingOp() === "override";
@@ -875,7 +925,7 @@ export function PrsPage(props: {
             >
               {`#${pr().number} · ${pr().author} · ${agoShort(pr().updatedAt)}`}
             </Text>
-            <If when={!!pendingOp() || !!pr().merge || pr().activeTask?.state === "active" || conflict() || pr().risks.perfRegression || pr().risks.apiChange || isStaleRc(pr())}>
+            <If when={!!pendingOp() || !!pr().merge || pr().activeTask?.state === "active" || conflict() || pr().risks.perfRegression || pr().risks.apiChange || isStaleRc(pr()) || pushedSince()}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 5, height: 15, flexShrink: 0 }}>
                 <If when={merging()}>
                   <Text testID={`pr-row-merging-${pr().number}`} style={{ fontSize: 11, fontWeight: "600", color: colors.up }}>
@@ -894,6 +944,11 @@ export function PrsPage(props: {
                 </If>
                 <If when={!pendingOp() && !pr().merge && pr().activeTask?.state === "active"}>
                   <Spinner size={11} tint={colors.info} />
+                </If>
+                <If when={pushedSince() && !pendingOp()}>
+                  <Text testID={`pr-row-pushed-${pr().number}`} style={{ fontSize: 11, fontWeight: "600", color: colors.info }}>
+                    {L("New commits", "有新提交")}
+                  </Text>
                 </If>
                 <If when={conflict() && !merging()}>
                   <Icon name="alert-triangle" size={12} weight={2} tint={colors.warn} />
@@ -1069,7 +1124,7 @@ export function PrsPage(props: {
           options={[
             { value: "ready", label: L("Mergeable", "可合并"), count: counts().ready, testID: "prs-filter-ready" },
             { value: "conflicts", label: L("Conflicts", "冲突"), count: counts().conflicts, testID: "prs-filter-conflicts" },
-            { value: "stale_rc", label: L("Stale", "滞留"), count: counts().staleRc, testID: "prs-filter-stale" },
+            { value: "changes", label: L("Changes", "待修改"), count: counts().changes, testID: "prs-filter-changes" },
             { value: "pending", label: L("Review", "待审"), count: counts().pending, testID: "prs-filter-pending" },
           ]}
         />
@@ -1217,6 +1272,9 @@ export function PrsPage(props: {
     const conflict = () => pr().mergeable === "CONFLICTING";
     const on = (action: PrActionKind) => prActionOn(pr(), action);
     const solving = () => on("resolve_conflict");
+    const fixing = () => on("fix_review");
+    /** A press is on its way, or the review is being changed: the PR's actions wait. */
+    const held = () => !!busyOp() || prHeld(b, pr().id);
     const ready = () => isPrReadyToMerge(pr());
     const staleRc = () => isStaleRc(pr());
     const hasRisk = () => hasPrRisk(pr());
@@ -1321,10 +1379,13 @@ export function PrsPage(props: {
       `${pr().headRef} → ${pr().baseRef} · +${pr().additions} −${pr().deletions} · ${pr().changedFiles} ${L("files", "个文件")}`;
     const hasPrivateContent = () =>
       !!pr().ledger || !!pr().ledgerPath || (pr().privateReports?.length ?? 0) > 0;
-    const cardElevation = (): ViewStyle => ({
-      backgroundColor: isDark() ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.032)",
-      borderWidth: 0,
-    });
+    // Opaque, the wash mixed into the page: the description's fade ends in exactly this color.
+    const cardColor = () => `color-mix(in srgb, ${isDark() ? "#ffffff 5%" : "#000000 3.2%"}, ${colors.background})`;
+    const cardElevation = (): ViewStyle => ({ backgroundColor: cardColor(), borderWidth: 0 });
+    const descBody = computed(() => descriptionBody(pr().body));
+    const cardTitle = (label: string) => (
+      <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "600", color: colors.text, flexShrink: 0 }}>{label}</Text>
+    );
 
     const mergeMethodLabel = (m: PrMergeMethod) =>
       m === "squash" ? L("Squash and merge", "Squash 合并")
@@ -1335,12 +1396,12 @@ export function PrsPage(props: {
     /** What the menu leads with: taking a merge request back, or merging a PR nobody approved. */
     const mergeActions = (): MoreAction[] => [
       ...(isPrMergeRequested(pr())
-        ? [{ id: "pr-cancel-merge-item", icon: "x-circle", symbol: "xmark.circle", label: L("Cancel merge", "取消合并"), run: () => void runAction(pr(), "cancel_merge") } as MoreAction]
+        ? [{ id: "pr-cancel-merge-item", icon: "x-circle", symbol: "xmark.circle", label: on("cancel_merge") ? prActionOnLabel("cancel_merge") : L("Cancel merge", "取消合并"), disabled: held() || on("cancel_merge"), run: () => void runAction(pr(), "cancel_merge") } as MoreAction]
         : []),
       ...(!ready() && !conflict() && !pr().isDraft && !merging()
         ? [{
           id: "pr-bypass-merge-item", icon: "git-merge", symbol: "arrow.triangle.merge",
-          label: L("Merge without approval…", "跳过评审直接合并…"), disabled: !!busyOp(), run: () => merge.confirm(pr()),
+          label: L("Merge without approval…", "跳过评审直接合并…"), disabled: held(), run: () => merge.confirm(pr()),
         } as MoreAction]
         : []),
     ];
@@ -1349,11 +1410,11 @@ export function PrsPage(props: {
       { id: "pr-edit-title-item", icon: "pencil", symbol: "pencil", label: L("Edit title…", "修改标题…"), run: () => openEditTitle(pr()) },
       {
         id: "pr-override-btn", icon: "sliders", symbol: "slider.horizontal.3",
-        label: pr().reviewStatus === "approved" ? L("Request changes…", "改为打回…") : L("Approve…", "改为通过…"), run: () => openOverride(pr()),
+        label: pr().reviewStatus === "approved" ? L("Request changes…", "改为打回…") : L("Approve…", "改为通过…"), disabled: held(), run: () => openOverride(pr()),
       },
-      { id: "pr-review-btn", icon: "refresh", symbol: "arrow.clockwise", label: on("review") ? prActionOnLabel("review") : L("Re-review", "重新审查"), disabled: !!busyOp() || on("review"), run: () => void runAction(pr(), "review") },
+      { id: "pr-review-btn", icon: "refresh", symbol: "arrow.clockwise", label: on("review") ? prActionOnLabel("review") : L("Re-review", "重新审查"), disabled: held() || on("review"), run: () => void runAction(pr(), "review") },
       ...(ci().state === "failed" && !conflict()
-        ? [{ id: "pr-fix-ci-btn", icon: "alert-triangle", symbol: "exclamationmark.triangle", label: on("fix_ci") ? prActionOnLabel("fix_ci") : L("Fix CI", "修复 CI"), disabled: !!busyOp() || on("fix_ci"), run: () => void runAction(pr(), "fix_ci") } as MoreAction]
+        ? [{ id: "pr-fix-ci-btn", icon: "alert-triangle", symbol: "exclamationmark.triangle", label: on("fix_ci") ? prActionOnLabel("fix_ci") : L("Fix CI", "修复 CI"), disabled: held() || on("fix_ci"), run: () => void runAction(pr(), "fix_ci") } as MoreAction]
         : []),
     ];
     const openOnGithub = () => void openUrl(pr().url).catch(() => {});
@@ -1483,11 +1544,12 @@ export function PrsPage(props: {
                 glass
                 label={on("review")
                   ? prActionOnLabel("review")
+                  : fixing() ? prActionOnLabel("fix_review")
                   : pr().reviewStatus === "changes_requested"
                     ? L("Re-review", "重新审查")
                     : L("Ask Agent to review", "派 Agent 审查")}
-                loading={on("review")}
-                disabled={!!busyOp() || on("review")}
+                loading={on("review") || fixing()}
+                disabled={held() || on("review") || fixing()}
                 onPress={() => void runAction(pr(), "review")}
               />
             }>
@@ -1495,9 +1557,9 @@ export function PrsPage(props: {
                 role="button"
                 testID="pr-merge-btn"
                 accessibilityLabel={merging() ? L("Merging pull request…", "正在合并 PR…") : L("Merge pull request", "合并 PR")}
-                accessibilityState={{ disabled: merging() || !!busyOp() }}
-                onPress={() => !merging() && !busyOp() && merge.confirm(pr())}
-                activeStyle={merging() || !!busyOp() ? undefined : { transform: [{ scale: 0.98 }], opacity: 0.88 }}
+                accessibilityState={{ disabled: merging() || held() }}
+                onPress={() => !merging() && !held() && merge.confirm(pr())}
+                activeStyle={merging() || held() ? undefined : { transform: [{ scale: 0.98 }], opacity: 0.88 }}
                 focusStyle={focusRing()}
                 style={{
                   minWidth: 92,
@@ -1507,9 +1569,9 @@ export function PrsPage(props: {
                   alignItems: "center",
                   justifyContent: "center",
                   gap: 6,
-                  opacity: merging() || !!busyOp() ? 0.65 : 1,
+                  opacity: merging() || held() ? 0.65 : 1,
                   cursor: "default",
-                  ...liquidGlassButton("success", merging() || !!busyOp()),
+                  ...liquidGlassButton("success", merging() || held()),
                 }}
               >
                 <If when={merging()}>
@@ -1529,7 +1591,7 @@ export function PrsPage(props: {
               glass
               label={on("followup_stale") ? prActionOnLabel("followup_stale") : L("Push to Approve", "派 Agent 推进通过")}
               loading={on("followup_stale")}
-              disabled={!!busyOp() || on("followup_stale")}
+              disabled={held() || on("followup_stale")}
               onPress={() => void runAction(pr(), "followup_stale")}
             />
           </If>
@@ -1541,16 +1603,16 @@ export function PrsPage(props: {
               height: touch ? 34 : 30,
               padding: 2,
               overflow: "hidden",
-              opacity: !!busyOp() && !solving() ? 0.5 : 1,
-              ...liquidGlassButton(solving() ? "secondary" : "primary", !!busyOp() && !solving()),
+              opacity: held() && !solving() ? 0.5 : 1,
+              ...liquidGlassButton(solving() ? "secondary" : "primary", held() && !solving()),
             }}
           >
             <View
               role="button"
               testID="pr-resolve-conflict-btn"
               accessibilityLabel={solving() ? prActionOnLabel("resolve_conflict") : L("Resolve conflicts", "派 Agent 解决冲突")}
-              accessibilityState={{ disabled: !!busyOp() || solving() }}
-              onPress={() => !busyOp() && !solving() && void runAction(pr(), "resolve_conflict")}
+              accessibilityState={{ disabled: held() || solving() }}
+              onPress={() => !held() && !solving() && void runAction(pr(), "resolve_conflict")}
               onMouseEnter={() => splitHover.set("left")}
               onMouseLeave={() => splitHover.set(null)}
               hoverStyle={solving() ? undefined : { backgroundColor: isDark() ? "rgba(0,0,0,0.10)" : "rgba(255,255,255,0.14)" }}
@@ -1626,7 +1688,7 @@ export function PrsPage(props: {
                   testID="pr-resolve-and-merge-btn"
                   icon="git-merge"
                   label={solving() ? L("Merge once resolved", "解决后合并") : L("Resolve & merge", "解决冲突并合并")}
-                  disabled={!!busyOp() || on("resolve_conflict_and_merge")}
+                  disabled={held() || on("resolve_conflict_and_merge")}
                   onSelect={() => void runAction(pr(), "resolve_conflict_and_merge")}
                 />
               </MenuPanel>
@@ -1648,7 +1710,7 @@ export function PrsPage(props: {
                 alignItems: "center",
                 justifyContent: "center",
                 cursor: "default",
-                ...liquidGlassButton("secondary", !!busyOp()),
+                ...liquidGlassButton("secondary", held()),
               }}
             >
               <Icon name="ellipsis" size={15} tint={colors.text} />
@@ -1667,7 +1729,10 @@ export function PrsPage(props: {
       if (next) props.onSelect(next.id);
     };
 
-    const reasonHint = () => L("Reason (e.g. perf regression, API needs simplification)…", "原因（如：性能回退、Public API 需简化）…");
+    // what is typed here never reaches GitHub as it is
+    const reasonHint = () => (overrideTarget() === "approved"
+      ? L("Note for the team, not posted on GitHub…", "备注，只给团队看，不发到 GitHub…")
+      : L("What to change; an agent words it for the author…", "要改什么，由 Agent 改写后告诉作者…"));
     const titleField = () => (
       <View style={fieldBox()}>
         <BaseInput
@@ -1735,7 +1800,7 @@ export function PrsPage(props: {
             accessibilityLabel={reasonHint()}
             autoComplete="off"
             autoCorrect={false}
-            class="placeholder:text-faint"
+            class={fieldHint}
             style={{ ...fieldBox(), minHeight: 48, borderWidth: 0, color: colors.text, fontSize: 16, lineHeight: 22 }}
           />
         </If>
@@ -1785,6 +1850,7 @@ export function PrsPage(props: {
             testID: "pr-override-confirm",
             label: L("Apply", "确认"),
             tone: overrideTarget() === "approved" ? "success" : undefined,
+            disabled: held(),
             onPress: () => void submitOverride(pr()),
           }}
         >
@@ -1804,7 +1870,7 @@ export function PrsPage(props: {
             borderBottomColor: colors.line,
             backgroundColor: colors.background,
             paddingHorizontal: colPadX(),
-            paddingTop: props.wide ? 18 : 10,
+            paddingTop: props.wide ? 13 : 10,
             paddingBottom: 12,
           }}
         >
@@ -1865,7 +1931,7 @@ export function PrsPage(props: {
               gap: 10,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0, paddingRight: props.wide ? (zoomed() && filtered().length > 1 ? 124 : 64) : 0 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0, minHeight: props.wide ? controlMetrics(true).height : undefined, paddingRight: props.wide ? (zoomed() && filtered().length > 1 ? 124 : 64) : 0 }}>
               <GithubAvatar login={pr().author} avatarUrl={pr().authorAvatar} size={18} />
               <Text style={{ fontSize: 13, fontWeight: "500", color: colors.muted, flexShrink: 0 }}>{pr().author}</Text>
               <Text style={{ fontSize: 13, color: colors.faint, flexShrink: 0 }}>·</Text>
@@ -1942,21 +2008,22 @@ export function PrsPage(props: {
           </View>
         </View>
 
+        {/* No fading edges: the header's hairline ends the top, and the scrim under the composer the bottom. */}
         <Scroll
           testID="pr-detail-scroll"
-          fadingEdgeLength={{ start: 10, end: 28 }}
           style={{ flex: 1, minWidth: 0 }}
         >
           <View
             style={{
               width: "100%",
-              maxWidth: colMaxWidth(),
+              // the padding is inside here, and outside the header's and the composer's column: the three share their edges
+              maxWidth: colMaxWidth() + 2 * colPadX(),
               alignSelf: "center",
               minWidth: 0,
               overflow: "hidden",
               paddingHorizontal: colPadX(),
               paddingTop: 16,
-              paddingBottom: 92 + (touch ? safeArea().bottom : 0),
+              paddingBottom: composerHeight() + 26,
               gap: 16,
             }}
           >
@@ -1979,8 +2046,7 @@ export function PrsPage(props: {
                 <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
                   <View style={{ marginTop: 2 }}><Icon name="shield-alert" size={15} tint={colors.warn} /></View>
                   <Text style={{ flex: 1, fontSize: 13.5, lineHeight: 20, color: colors.text }}>
-                    <Text style={{ fontWeight: "600", color: colors.warn }}>{L("Public API change — ", "涉及 Public API 变更：")}</Text>
-                    {cleanProse(pr().risks.apiSummary || L("Confirm the API surface is necessary before merging.", "合并前请确认 API 设计是否必要且简洁。"))}
+                    {cleanProse(pr().risks.apiSummary || L("Changes the public API: confirm it is needed before merging.", "有公开 API 变更，合并前请确认是否必要。"))}
                   </Text>
                 </View>
               </If>
@@ -1988,8 +2054,7 @@ export function PrsPage(props: {
                 <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
                   <View style={{ marginTop: 2 }}><Icon name="gauge" size={15} tint={colors.danger} /></View>
                   <Text style={{ flex: 1, fontSize: 13.5, lineHeight: 20, color: colors.text }}>
-                    <Text style={{ fontWeight: "600", color: colors.danger }}>{L("Performance concern — ", "性能回退警示：")}</Text>
-                    {cleanProse(pr().risks.perfSummary || L("Slower path or unmeasured hot path noted in review.", "评审中发现变慢或未实测热路径。"))}
+                    {cleanProse(pr().risks.perfSummary || L("The review found a slower or unmeasured path.", "评审发现有变慢或没有实测的路径。"))}
                   </Text>
                 </View>
               </If>
@@ -2009,7 +2074,7 @@ export function PrsPage(props: {
                 gap: 8,
                 paddingHorizontal: 14,
                 paddingVertical: 10,
-                borderRadius: 10,
+                borderRadius: 12,
                 borderCurve: "continuous",
                 backgroundColor: tints.info,
                 cursor: "default",
@@ -2023,119 +2088,27 @@ export function PrsPage(props: {
             </View>
           </If>
 
-          {/* TAB 1 (GitHub-style Conversation): ~1-page collapsible PR Description at top, followed by Internal Review & Reviews */}
+          {/* TAB 1 (GitHub-style Conversation): Internal Review on top, then the ~1-page collapsible PR Description and Reviews */}
           <If when={detailTab() === "overview"}>
             <View testID="pr-overview-pane" style={{ width: "100%", minWidth: 0, gap: 16 }}>
-              {/* PR Description card: shows ~1 page (~320pt) of real Markdown by default, expandable inline when longer */}
-              <View
-                testID="pr-description-pane"
-                style={{
-                  width: "100%",
-                  minWidth: 0,
-                  borderRadius: 12,
-                  borderCurve: "continuous",
-                  overflow: "hidden",
-                  ...cardElevation(),
-                }}
-              >
+              {/* Private Internal Review Conclusion — calm tonal card, zero AI-style left accent bars; absent until there is one */}
+              <If when={!!pr().ledger}>
                 <View
                   style={{
-                    flexDirection: "row",
-                    alignItems: "center",
+                    borderRadius: 12,
+                    borderCurve: "continuous",
+                    paddingHorizontal: 14,
+                    paddingVertical: 12,
                     gap: 8,
-                    paddingHorizontal: 14,
-                    paddingTop: 11,
-                    paddingBottom: 8,
+                    backgroundColor: pr().ledger?.verdict === "approve"
+                      ? tints.up
+                      : pr().ledger?.verdict === "changes_requested"
+                        ? tints.danger
+                        : isDark() ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.032)",
                   }}
                 >
-                  <Text style={{ fontSize: 12, fontWeight: "600", color: colors.text, flexShrink: 0 }}>
-                    {L("Description", "描述")}
-                  </Text>
-                  <Text style={{ flex: 1, minWidth: 0, fontSize: 11.5, color: colors.faint, fontFamily: mono, numberOfLines: 1 }}>
-                    {diffSubtitle()}
-                  </Text>
-                </View>
-
-                <View
-                  style={{
-                    width: "100%",
-                    minWidth: 0,
-                    paddingHorizontal: 14,
-                    paddingBottom: 12,
-                    ...(descExpanded() ? {} : { maxHeight: 320, overflow: "hidden" }),
-                  }}
-                >
-                  <View
-                    style={{ width: "100%", minWidth: 0, flexShrink: 0 }}
-                    onLayout={({ bounds }) => {
-                      if (bounds.size.height > 0) descHeight.set(Math.round(bounds.size.height));
-                    }}
-                  >
-                    <If when={pr().body.trim().length > 0} else={
-                      <If when={!pr().detailFetchedAt} else={
-                        <Text style={{ fontSize: 13.5, lineHeight: 21, color: colors.muted }}>
-                          {L("No description provided.", "未填写描述。")}
-                        </Text>
-                      }>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 }}>
-                          <Spinner size={13} tint={colors.faint} />
-                          <Text style={{ fontSize: 13.5, color: colors.muted }}>{L("Loading…", "加载中…")}</Text>
-                        </View>
-                      </If>
-                    }>
-                      <PrMarkdown testID="pr-desc-text" text={pr().body.trim()} />
-                    </If>
-                  </View>
-                </View>
-
-                <If when={descExpanded() || descHeight() > 324 || pr().body.length > 480 || pr().body.split("\n").length > 10}>
-                  <View
-                    role="button"
-                    testID="pr-desc-toggle"
-                    accessibilityLabel={descExpanded() ? L("Collapse description", "收起描述") : L("Expand description", "展开全文")}
-                    accessibilityState={{ expanded: descExpanded() }}
-                    onPress={() => descExpanded.set(!descExpanded())}
-                    hoverStyle={{ backgroundColor: colors.glassHover }}
-                    activeStyle={{ backgroundColor: colors.glassPressed }}
-                    focusStyle={focusRing()}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      gap: 5,
-                      paddingVertical: 8,
-                      borderTopWidth: 0.5,
-                      borderTopColor: colors.line,
-                      cursor: "default",
-                    }}
-                  >
-                    <Text style={{ fontSize: 12, fontWeight: "500", color: colors.muted }}>
-                      {descExpanded() ? L("Show less", "收起") : L("Show more", "展开全文")}
-                    </Text>
-                    <Icon name={descExpanded() ? "chevron-up" : "chevron-down"} size={13} tint={colors.muted} />
-                  </View>
-                </If>
-              </View>
-
-              {/* Private Internal Review Conclusion — calm tonal card, zero AI-style left accent bars */}
-              <View
-                style={{
-                  borderRadius: 12,
-                  borderCurve: "continuous",
-                  paddingHorizontal: 14,
-                  paddingVertical: 12,
-                  gap: 8,
-                  backgroundColor: pr().ledger?.verdict === "approve"
-                    ? tints.up
-                    : pr().ledger?.verdict === "changes_requested"
-                      ? tints.danger
-                      : isDark() ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.032)",
-                }}
-              >
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    <Text style={{ fontSize: 12, fontWeight: "600", color: colors.text }}>
-                      {L("Internal review", "内部评审")}
-                    </Text>
+                    {cardTitle(L("Internal review", "内部评审"))}
                     <If when={(pr().ledgerRounds?.length ?? 0) > 1}>
                       <View
                         role="button"
@@ -2152,13 +2125,7 @@ export function PrsPage(props: {
                     </If>
                   </View>
 
-                  <If when={pr().ledger} else={
-                    <Text testID="pr-ledger-summary" style={{ fontSize: 13.5, lineHeight: 21, color: colors.muted }}>
-                      {L("No internal review yet.", "暂无内部评审。")}
-                    </Text>
-                  }>
-                    <PrMarkdown testID="pr-ledger-summary" text={cleanProse(pr().ledger!.summary)} compact />
-                  </If>
+                  <PrMarkdown testID="pr-ledger-summary" text={cleanProse(pr().ledger!.summary)} compact />
 
                   <If when={roundsExpanded() && (pr().ledgerRounds?.length ?? 0) > 1}>
                     <View style={{ gap: 8, paddingTop: 6, borderTopWidth: 0.5, borderTopColor: colors.line }}>
@@ -2174,14 +2141,118 @@ export function PrsPage(props: {
                       </Each>
                     </View>
                   </If>
+                </View>
+              </If>
+
+              {/* PR Description card: shows ~1 page (~320pt) of real Markdown by default, expandable inline when longer */}
+              <View
+                testID="pr-description-pane"
+                ref={(r) => { descCard = r; }}
+                style={{
+                  width: "100%",
+                  minWidth: 0,
+                  borderRadius: 12,
+                  borderCurve: "continuous",
+                  overflow: "hidden",
+                  ...cardElevation(),
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 16,
+                    paddingHorizontal: 14,
+                    paddingTop: 12,
+                    paddingBottom: 8,
+                  }}
+                >
+                  {cardTitle(L("Description", "描述"))}
+                  <Text style={{ flexShrink: 1, minWidth: 0, fontSize: 11.5, lineHeight: 18, color: colors.faint, fontFamily: mono, numberOfLines: 1 }}>
+                    {diffSubtitle()}
+                  </Text>
+                </View>
+
+                <View
+                  style={{
+                    width: "100%",
+                    minWidth: 0,
+                    paddingHorizontal: 14,
+                    paddingBottom: descLong() ? 0 : 14,
+                    ...(!descExpanded() && (descLong() || !descHeight()) ? { maxHeight: DESC_PREVIEW, overflow: "hidden" } : {}),
+                  }}
+                >
+                  <View
+                    style={{ width: "100%", minWidth: 0, flexShrink: 0 }}
+                    onLayout={({ bounds }) => {
+                      if (bounds.size.height > 0) descHeight.set(Math.round(bounds.size.height));
+                    }}
+                  >
+                    <If when={descBody().length > 0} else={
+                      <If when={!pr().detailFetchedAt} else={
+                        <Text style={{ fontSize: 13.5, lineHeight: 21, color: colors.muted }}>
+                          {L("No description provided.", "未填写描述。")}
+                        </Text>
+                      }>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 }}>
+                          <Spinner size={13} tint={colors.faint} />
+                          <Text style={{ fontSize: 13.5, color: colors.muted }}>{L("Loading…", "加载中…")}</Text>
+                        </View>
+                      </If>
+                    }>
+                      <PrMarkdown testID="pr-desc-text" text={descBody()} />
+                    </If>
+                  </View>
+                  {/* The preview's last lines fade into the card, and the button under them sits on the same surface */}
+                  <If when={descLong() && !descExpanded()}>
+                    <View
+                      testID="pr-desc-fade"
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        height: DESC_FADE,
+                        pointerEvents: "none",
+                        backgroundImage: `linear-gradient(to bottom, ${alpha(cardColor(), 0)}, ${cardColor()} 84%)`,
+                      }}
+                    />
+                  </If>
+                </View>
+
+                <If when={descLong()}>
+                  <View
+                    role="button"
+                    testID="pr-desc-toggle"
+                    accessibilityLabel={descExpanded() ? L("Collapse description", "收起描述") : L("Expand description", "展开全文")}
+                    accessibilityState={{ expanded: descExpanded() }}
+                    onPress={toggleDescription}
+                    onMouseEnter={() => descHover.set(true)}
+                    onMouseLeave={() => descHover.set(false)}
+                    activeStyle={{ opacity: 0.7 }}
+                    focusStyle={focusRing()}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 4,
+                      height: touch ? 44 : 38,
+                      cursor: "default",
+                    }}
+                  >
+                    <Text style={{ fontSize: 12.5, lineHeight: 18, fontWeight: "500", color: descHover() ? colors.text : colors.muted }}>
+                      {descExpanded() ? L("Show less", "收起") : L("Show more", "展开全文")}
+                    </Text>
+                    <Icon name={descExpanded() ? "chevron-up" : "chevron-down"} size={14} tint={descHover() ? colors.text : colors.muted} />
+                  </View>
+                </If>
               </View>
 
               {/* GitHub Reviews, Comments & Inline Replies — EACH reply in its own separate card, newest first, with GitHub avatar & TextView Markdown */}
               <View testID="pr-discussions" style={{ gap: 12 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <Text style={{ fontSize: 12, fontWeight: "600", color: colors.faint }}>
-                    {L("Reviews", "评审")}
-                  </Text>
+                  {cardTitle(L("Reviews", "评审"))}
                   <If when={!pr().detailFetchedAt && discussions().length === 0}>
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                       <Spinner size={11} tint={colors.faint} />
@@ -2518,8 +2589,24 @@ export function PrsPage(props: {
           </View>
         </Scroll>
 
+        {/* What scrolls under the composer fades into the page, so no cut line of text shows below the capsule */}
+        <View
+          testID="pr-composer-scrim"
+          style={{
+            position: "absolute",
+            left: 0,
+            // clear of the scroll bar
+            right: 14,
+            bottom: 0,
+            height: 96 + (touch && keyboardFrame().height === 0 ? safeArea().bottom : 0),
+            pointerEvents: "none",
+            backgroundImage: `linear-gradient(to bottom, ${alpha(colors.background, 0)}, ${alpha(colors.background, 0.86)} 45%, ${colors.background} 80%)`,
+          }}
+        />
+
         {/* Floating Noop Adaptive Liquid Glass Composer (identical feel to Main Chat & TaskDetail) */}
         <View
+          onLayout={({ bounds }) => composerHeight.set(bounds.size.height)}
           style={{
             position: "absolute",
             left: 0,
@@ -2538,13 +2625,7 @@ export function PrsPage(props: {
               maxWidth: colMaxWidth(),
               width: "100%",
               alignSelf: "center",
-              flexDirection: "row",
-              alignItems: "flex-end",
-              gap: 8,
-              paddingLeft: 16,
-              paddingRight: 7,
-              paddingVertical: 6,
-              ...composerGlass(composerFocused()),
+              ...composerRow(composerFocused()),
             }}
           >
             <BaseInput
@@ -2563,24 +2644,12 @@ export function PrsPage(props: {
                   : L(`Message Agent about #${pr().number}…`, `针对 #${pr().number} 指示 Agent…`)
               }
               class="placeholder:text-faint"
-              style={{
-                flex: 1,
-                minHeight: 32,
-                maxHeight: 128,
-                paddingHorizontal: 0,
-                paddingVertical: 6,
-                fontSize: 14.5,
-                lineHeight: 20,
-                color: colors.text,
-                borderWidth: 0,
-                backgroundColor: "transparent",
-              }}
+              style={{ ...composerField(), maxHeight: 128 }}
             />
             <IconButton
               testID="pr-composer-send"
               variant="primary"
               icon="arrow-up"
-              size="sm"
               label={L("Send to Agent", "发送给 Agent")}
               disabled={!composerText().trim() || composerSending()}
               onPress={() => void sendComposer(pr())}
@@ -2657,6 +2726,7 @@ export function PrsPage(props: {
                     glass
                     variant={overrideTarget() === "approved" ? "success" : "primary"}
                     label={L("Apply", "确认改判")}
+                    disabled={held()}
                     onPress={() => void submitOverride(pr())}
                   />
                 </View>

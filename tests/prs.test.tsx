@@ -1,5 +1,6 @@
 import { describe, expect, open, test } from "nsh/test";
 import { createDemoHub } from "../src/state/demo";
+import { descriptionBody } from "../src/prs/PrsPage";
 import type { PrSnapshot } from "../src/state/prs";
 
 describe("PRs demo API", () => {
@@ -69,6 +70,16 @@ describe("PRs demo API", () => {
   });
 });
 
+test("only the title a description opens with is left out, whatever comments surround it", () => {
+  expect(descriptionBody("## Description\n\nText")).toBe("Text");
+  expect(descriptionBody("<!-- a -->\n<!-- b -->\n## Description\nText\n## Description")).toBe("Text\n## Description");
+  const kept = "<!-- a -->\nReal intro\n\n<!-- b -->\n## Description\ntext";
+  expect(descriptionBody(kept)).toBe(kept);
+  expect(descriptionBody("## Description of the bug\nText")).toBe("## Description of the bug\nText");
+  const many = "<!-- x -->\n".repeat(400) + "Text";
+  expect(descriptionBody(many)).toBe(many);
+});
+
 describe("Pull Requests workspace in the app", () => {
   test("opens Pull Requests from sidebar, shows internal review & private reports, filters conflicts/stale RC, and merges", async () => {
     const app = await open("../App.tsx", { network: {}, width: 1280, height: 820, platform: "macos" });
@@ -81,11 +92,12 @@ describe("Pull Requests workspace in the app", () => {
     await app.press("id:sidebar-prs");
     await app.waitFor("id:prs-page");
     await app.waitFor("id:pr-detail-title");
-    // GitHub-style default Overview tab: ~1-page Markdown PR description at top with Show more toggle, plus internal review & discussions below
+    // GitHub-style default Overview tab: internal review on top, then the ~1-page Markdown PR description with its Show more toggle, and discussions below
     await app.waitFor("id:pr-description-pane");
     await app.waitFor("id:pr-desc-text");
     await app.waitFor("id:pr-desc-toggle");
     await app.waitFor("id:pr-ledger-summary");
+    expect(app.layout("id:pr-ledger-summary")!.y).toBeLessThan(app.layout("id:pr-description-pane")!.y);
     await app.waitFor("id:pr-discussions");
     await app.waitFor("id:pr-discussion-d-8625-1");
     await app.waitFor("id:prs-repo-menu");
@@ -105,6 +117,9 @@ describe("Pull Requests workspace in the app", () => {
     const zoomBefore = app.layout("id:pr-detail-zoom")!;
     await app.press("id:pr-detail-zoom");
     await app.waitUntil(() => !app.shows("id:prs-list-column"));
+    // reading full width, the cards line up with the composer
+    expect(app.layout("id:pr-description-pane")!.x).toBe(app.layout("id:pr-composer")!.x);
+    expect(app.layout("id:pr-description-pane")!.width).toBe(app.layout("id:pr-composer")!.width);
     const zoomAfter = app.layout("id:pr-detail-zoom")!;
     expect(zoomAfter.x).toBe(zoomBefore.x);
     expect(zoomAfter.y).toBe(zoomBefore.y);
@@ -151,18 +166,22 @@ describe("Pull Requests workspace in the app", () => {
     await app.waitFor("id:prs-repo-longbridge-gpui-kit");
     expect(app.shows("id:prs-repo-all")).toBe(false);
     await app.press("id:prs-repo-longbridge-gpui-kit");
-    await app.press("id:prs-filter-stale");
+    await app.press("id:prs-filter-changes");
     await app.waitFor("id:pr-row-longbridge-gpui-kit-5259");
     await app.press("id:pr-row-longbridge-gpui-kit-5259");
     await app.waitFor("id:pr-risk-banner");
+    // The banner says what the review wrote, with no label of its own in front that could contradict it
+    expect(app.shows("text:/Public API change —|涉及 Public API 变更/")).toBe(false);
     await app.waitFor("id:pr-followup-stale-btn");
 
-    // Switch back to nsh → non-Approved PR (#8559) lives under Review tab, hides green Merge button and requires explicit bypass via ··· menu
+    // Switch back to nsh → non-Approved PR (#8559) lives under Changes tab with the author's new commits marked, hides green Merge button and requires explicit bypass via ··· menu
     await app.press("id:prs-repo-menu");
     await app.waitFor("id:prs-repo-longbridge-nsh");
     await app.press("id:prs-repo-longbridge-nsh");
-    await app.press("id:prs-filter-pending");
+    await app.press("id:prs-filter-changes");
     await app.waitFor("id:pr-row-longbridge-nsh-8559");
+    await app.waitFor("id:pr-row-pushed-8559");
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/prs-changes.png`);
     await app.press("id:pr-row-longbridge-nsh-8559");
     await app.waitFor("id:pr-ask-review-btn");
     expect(app.shows("id:pr-merge-btn")).toBe(false);
@@ -280,6 +299,46 @@ describe("Pull Requests workspace in the app", () => {
     await app.waitFor("id:prs-filter-merging");
   });
 
+  test("Request Changes with a fix locks the PR's button until its agent is through, and leaves another review possible", async () => {
+    const app = await open("../App.tsx", { network: {}, width: 1280, height: 820, platform: "macos" });
+    await app.waitFor("id:try-demo");
+    await app.press("id:try-demo");
+    await app.waitFor("id:sidebar-prs");
+    await app.press("id:sidebar-prs");
+    await app.waitFor("id:pr-row-longbridge-nsh-8625");
+    await app.press("id:pr-row-longbridge-nsh-8625");
+    const shot = async (name: string) => { if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/${name}.png`); };
+    const requestChanges = async (why: string) => {
+      await app.press("id:pr-more-btn");
+      await app.waitFor("id:pr-override-btn");
+      await app.press("id:pr-override-btn");
+      await app.waitFor("id:pr-override-confirm");
+      await app.type("id:pr-override-reason", why);
+      await app.press("id:pr-override-confirm");
+      await app.waitUntil(() => !app.shows("id:pr-override-confirm"));
+    };
+    await requestChanges("Slower on Android 16");
+    await app.press("id:prs-filter-changes");
+    await app.waitFor("id:pr-row-longbridge-nsh-8625");
+    await app.press("id:pr-row-longbridge-nsh-8625");
+    await app.waitFor("text:Making the changes…");
+    const agent = app.texts("id:pr-active-task-id")[0];
+    await expect(app.press("id:pr-ask-review-btn")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+    await app.keyboard.press("alt+1");
+    await app.wait(50);
+    expect(app.texts("id:pr-active-task-id")[0]).toBe(agent);
+    await shot("fixing-dark");
+    await app.press("id:pr-more-btn");
+    await app.waitFor("id:pr-review-btn");
+    await shot("fixing-menu");
+    await app.press("id:pr-review-btn");
+    await app.waitFor("text:Reviewing…");
+    // in the conversation its row says so as well
+    await app.press("text:Channel");
+    await app.waitFor("id:msg-pr-nsh#8625");
+    expect(app.shows("id:msg-pr-merge-nsh#8625")).toBe(false);
+  });
+
   test("iOS PR detail stays strictly within 390pt viewport without horizontal page overflow", async () => {
     const app = await open("../App.tsx", { network: {}, width: 390, height: 844, platform: "ios" });
     await app.waitFor("id:try-demo");
@@ -338,6 +397,32 @@ describe("Pull Requests workspace in the app", () => {
       await app.back();
       await app.waitFor("id:composer");
       expect(app.shows("id:prs-list-column")).toBe(false);
+    });
+  }
+
+  for (const platform of ["ios", "android", "macos", "windows"] as const) {
+    test(`${platform}: the PR composer is one line high at rest, its text level with the send button`, async () => {
+      const phone = platform === "ios" || platform === "android";
+      const app = await open("../App.tsx", { network: {}, width: phone ? 390 : 1280, height: 844, platform });
+      await app.waitFor("id:try-demo");
+      await app.press("id:try-demo");
+      if (phone) {
+        await app.waitFor("label:Menu");
+        await app.press("label:Menu");
+      }
+      await app.waitFor("id:sidebar-prs");
+      await app.press("id:sidebar-prs");
+      await app.waitFor("id:pr-row-longbridge-nsh-8625");
+      await app.press("id:pr-row-longbridge-nsh-8625");
+      await app.waitFor("id:pr-composer-input");
+      const middle = (id: string) => { const b = app.layout(id)!; return b.y + b.height / 2; };
+      expect(middle("id:pr-composer-input")).toBe(middle("id:pr-composer-send"));
+      expect(middle("id:pr-composer-input")).toBe(middle("id:pr-composer"));
+      const rest = app.layout("id:pr-composer")!.height;
+      await app.type("id:pr-composer-input", "One\nTwo\nThree");
+      expect(app.layout("id:pr-composer")!.height).toBeGreaterThan(rest);
+      const end = (id: string) => { const b = app.layout(id)!; return b.y + b.height; };
+      expect(end("id:pr-composer-input")).toBe(end("id:pr-composer-send"));
     });
   }
 
@@ -410,6 +495,40 @@ describe("Pull Requests workspace in the app", () => {
     await app.press("id:pr-merge-confirm-btn");
     await app.waitFor("id:prs-list-column");
     expect(app.shows("id:pr-row-longbridge-nsh-8625")).toBe(false);
+  });
+
+  test("a long description opens and closes in its card; a short one shows in full with nothing to press", async () => {
+    const app = await open("./fixtures/pr-moves-on.tsx", { width: 1280, height: 1100, platform: "macos" });
+    await app.waitFor("id:pr-desc-toggle");
+    // the preview fades out right above the button, in the card
+    const card = app.layout("id:pr-description-pane")!;
+    const fade = app.layout("id:pr-desc-fade")!;
+    const toggle = app.layout("id:pr-desc-toggle")!;
+    expect(Math.round(fade.y + fade.height)).toBe(Math.round(toggle.y));
+    expect(toggle.y + toggle.height <= card.y + card.height + 0.5).toBe(true);
+    await app.press("id:pr-desc-toggle");
+    await app.waitUntil(() => app.layout("id:pr-description-pane")!.height > card.height);
+    expect(app.shows("id:pr-desc-fade")).toBe(false);
+    await app.press("id:pr-desc-toggle");
+    await app.waitUntil(() => app.layout("id:pr-description-pane")!.height === card.height);
+    // #8625 gets conflicts and leaves the list: the page moves on to #8559, whose description is one line
+    await app.keyboard.press("f9");
+    await app.waitFor("text:Ensures headless text lines do not expand beyond explicit tight lineHeight values.");
+    await app.waitUntil(() => !app.shows("id:pr-desc-toggle"));
+  });
+
+  test("a description closed from its end goes back to its card, not to the review above it", async () => {
+    const app = await open("./fixtures/pr-moves-on.tsx", { width: 1280, height: 620, platform: "macos" });
+    await app.waitFor("id:pr-desc-toggle");
+    const closed = app.layout("id:pr-description-pane")!.height;
+    await app.press("id:pr-desc-toggle");
+    await app.waitFor("text:Show less");
+    const pane = app.layout("id:pr-detail-scroll")!;
+    await app.scroll("id:pr-detail-scroll", 5000);
+    expect(app.layout("id:pr-description-pane")!.y).toBeLessThan(pane.y);
+    await app.press("id:pr-desc-toggle");
+    await app.waitUntil(() => app.layout("id:pr-description-pane")!.height === closed);
+    await app.waitUntil(() => Math.abs(app.layout("id:pr-description-pane")!.y - pane.y) < 1);
   });
 
   test("a merged PR's page keeps its content until the page is gone, not empty behind the closing sheet", async () => {
@@ -499,6 +618,21 @@ describe("Pull requests under a message", () => {
     expect(app.shows("id:prs-list-column")).toBe(false);
     await app.press("Back to Channel");
     await app.waitFor("id:msg-prs");
+  });
+
+  test("a PR whose requested changes an agent is making says so in its row", async () => {
+    const app = await demo({ width: 1280, height: 820, platform: "macos" });
+    await app.press("id:msg-pr-open-nsh#8625");
+    await app.waitFor("id:pr-more-btn");
+    await app.press("id:pr-more-btn");
+    await app.waitFor("id:pr-override-btn");
+    await app.press("id:pr-override-btn");
+    await app.waitFor("id:pr-override-confirm");
+    await app.press("id:pr-override-confirm");
+    await app.waitFor("text:Making the changes…");
+    await app.press("Back to Channel");
+    await app.waitFor("text:Agent on the changes");
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/fixing-row.png`);
   });
 
   test("a merge that asks for no approval says so; keys do not answer a card from under the confirmation", async () => {

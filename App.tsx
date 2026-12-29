@@ -96,6 +96,8 @@ import {
   type IconName,
   isDark,
   noBackdropBlur,
+  macPaneFill,
+  macWindowBase,
   paneGlassEdge,
   radius,
   scrollbarTheme,
@@ -107,7 +109,9 @@ import {
   Badge,
   Button,
   CloseButton,
+  composerField,
   composerGlass,
+  composerRow,
   corner,
   controlFont,
   cardFill,
@@ -384,58 +388,61 @@ function createHub(cfg: Config) {
   let failures = 0;
   let lastFrame = 0;
 
+  /** Presses the host has answered for, or has not in time, no longer hold their PR. */
+  function settlePrOps(next: PrSnapshot) {
+    const pending = untracked(pendingPrOps);
+    const ids = Object.keys(pending);
+    if (ids.length) {
+      const nowMs = Date.now();
+      let changed = false;
+      const remaining: Record<string, { kind: "merge" | "override"; at: number; opId?: string }> = { ...pending };
+      for (const id of ids) {
+        const entry = pending[id];
+        const op = (next.ops ?? []).find((o) =>
+          o.prId === id && o.kind === entry.kind
+          && (entry.opId ? o.id === entry.opId : (Date.parse(o.at) || 0) >= entry.at - 5_000),
+        );
+        const gone = !next.items.some((x) => x.id === id);
+        if (op?.state === "error") {
+          delete remaining[id];
+          changed = true;
+          prOpSettled.set({ prId: id, kind: entry.kind, ok: false, message: op.message || L("Operation failed.", "操作失败。"), at: nowMs });
+        } else if (op?.state === "done" || (entry.kind === "merge" && gone)) {
+          delete remaining[id];
+          changed = true;
+          prOpSettled.set({
+            prId: id,
+            kind: entry.kind,
+            ok: true,
+            gone,
+            message: op?.message || (entry.kind === "merge" ? L(`Merged ${id}`, `已合并 ${id}`) : L(`Updated ${id}`, `已更新 ${id}`)),
+            at: nowMs,
+          });
+        } else if (nowMs - entry.at > 90_000 && entry.kind === "merge" && next.items.some((x) => x.id === id && x.merge)) {
+          // several presses wait for each other: the host has the request and its own state shows from here on
+          delete remaining[id];
+          changed = true;
+        } else if (nowMs - entry.at > 90_000) {
+          delete remaining[id];
+          changed = true;
+          prOpSettled.set({
+            prId: id,
+            kind: entry.kind,
+            ok: false,
+            message: entry.kind === "merge"
+              ? L(`Merge timed out for ${id}. Check host status or refresh.`, `${id} 合并超时，请检查主机状态或刷新确认。`)
+              : L(`Review update timed out for ${id}. Check host status or refresh.`, `${id} 状态改判超时，请检查主机状态或刷新确认。`),
+            at: nowMs,
+          });
+        }
+      }
+      if (changed) pendingPrOps.set(remaining);
+    }
+  }
+
   function applyPrs(next: PrSnapshot, fromServer = true) {
     if (prsRefreshTimer) { clearTimeout(prsRefreshTimer); prsRefreshTimer = undefined; }
-    if (fromServer) {
-      const pending = untracked(pendingPrOps);
-      const ids = Object.keys(pending);
-      if (ids.length) {
-        const nowMs = Date.now();
-        let changed = false;
-        const remaining: Record<string, { kind: "merge" | "override"; at: number; opId?: string }> = { ...pending };
-        for (const id of ids) {
-          const entry = pending[id];
-          const op = (next.ops ?? []).find((o) =>
-            o.prId === id && o.kind === entry.kind
-            && (entry.opId ? o.id === entry.opId : (Date.parse(o.at) || 0) >= entry.at - 5_000),
-          );
-          const gone = !next.items.some((x) => x.id === id);
-          if (op?.state === "error") {
-            delete remaining[id];
-            changed = true;
-            prOpSettled.set({ prId: id, kind: entry.kind, ok: false, message: op.message || L("Operation failed.", "操作失败。"), at: nowMs });
-          } else if (op?.state === "done" || (entry.kind === "merge" && gone)) {
-            delete remaining[id];
-            changed = true;
-            prOpSettled.set({
-              prId: id,
-              kind: entry.kind,
-              ok: true,
-              gone,
-              message: op?.message || (entry.kind === "merge" ? L(`Merged ${id}`, `已合并 ${id}`) : L(`Updated ${id}`, `已更新 ${id}`)),
-              at: nowMs,
-            });
-          } else if (nowMs - entry.at > 90_000 && entry.kind === "merge" && next.items.some((x) => x.id === id && x.merge)) {
-            // several presses wait for each other: the host has the request and its own state shows from here on
-            delete remaining[id];
-            changed = true;
-          } else if (nowMs - entry.at > 90_000) {
-            delete remaining[id];
-            changed = true;
-            prOpSettled.set({
-              prId: id,
-              kind: entry.kind,
-              ok: false,
-              message: entry.kind === "merge"
-                ? L(`Merge timed out for ${id}. Check host status or refresh.`, `${id} 合并超时，请检查主机状态或刷新确认。`)
-                : L(`Review update timed out for ${id}. Check host status or refresh.`, `${id} 状态改判超时，请检查主机状态或刷新确认。`),
-              at: nowMs,
-            });
-          }
-        }
-        if (changed) pendingPrOps.set(remaining);
-      }
-    }
+    if (fromServer) settlePrOps(next);
     prs.set(next);
     if (!isDemo(cfg.url)) {
       try {
@@ -451,6 +458,8 @@ function createHub(cfg: Config) {
     const prev = cur[prId];
     const at = prev && prev.kind === kind ? prev.at : Date.now();
     pendingPrOps.set({ ...cur, [prId]: { kind, at, ...(opId ? { opId } : prev?.kind === kind && prev.opId ? { opId: prev.opId } : {}) } });
+    // no list comes from a host that is away
+    setTimeout(() => { if (!disposed) settlePrOps(untracked(prs)); }, 91_000);
   }
 
   function clearPrOpPending(prId: string) {
@@ -814,25 +823,25 @@ function AppearanceSegments(props: { glass?: boolean; testID: string }) {
 const LIST_FADE = 14;
 /** Shared edge for controls and grouped settings surfaces. */
 const surfaceEdge = () => colors.line;
-/** The desktops whose window has a system material behind it (`nsh.json` `window.backdrop`): macOS's sidebar material,
- * Windows 11's Acrylic. */
+/** The desktops whose surfaces are drawn for a window with a material behind it. Only Windows 11 keeps one (Acrylic);
+ * macOS drops it when the app starts. */
 const windowMaterial = hasWindow && (platform.os === "macos" || platform.os === "windows");
 /**
- * The chat as a floating pane on the window's glass (macOS, wide): inset from the window's top, right and bottom
+ * The chat as a floating pane on the window's base (macOS, wide): inset from the window's top, right and bottom
  * edges (and its left with the sidebar folded) as far as the sidebar's header is from the top, with corners nested in the window's. The
- * card is a pane of clear Liquid Glass under a wash of the page's color: the window's material (the desktop blurred
- * through it) still shows, and the channel reads as the same page as the opaque ones; a faint hairline rim marks its edge.
+ * card has a plain fill (`macPaneFill`), and a faint hairline rim marks its edge.
  */
 const paneGlass = (): ViewStyle => {
-  const glass = platform.os === "macos";
-  // Nex-grade directional specular edge over clear Liquid Glass on macOS; clean thin wash on Windows Acrylic.
-  const rim = alpha(colors.text, glass ? (isDark() ? 0.08 : 0.05) : (isDark() ? 0.12 : 0.08));
+  const mac = platform.os === "macos";
+  // Nex-grade directional specular edge on macOS, with no glass under it: a pane-sized one is blurred again on every
+  // frame of a scroll. Clean thin wash on Windows Acrylic.
+  const rim = alpha(colors.text, mac ? (isDark() ? 0.08 : 0.05) : (isDark() ? 0.12 : 0.08));
   return {
     marginTop: sidebarInset, marginRight: sidebarInset, marginBottom: sidebarInset,
     borderRadius: 12, borderTopLeftRadius: 12, borderBottomLeftRadius: 12, borderTopRightRadius: 12, borderBottomRightRadius: 12,
     borderCurve: "continuous",
-    borderWidth: glass ? 0 : 1, borderLeftWidth: glass ? 0 : 1, borderColor: rim, borderLeftColor: rim,
-    ...(glass ? { backgroundColor: alpha(colors.background, isDark() ? 0.6 : 0.7), glassEffect: "clear", boxShadow: paneGlassEdge() }
+    borderWidth: mac ? 0 : 1, borderLeftWidth: mac ? 0 : 1, borderColor: rim, borderLeftColor: rim,
+    ...(mac ? { backgroundColor: macPaneFill(), boxShadow: paneGlassEdge() }
       : windowMaterial ? { backgroundColor: alpha(colors.background, isDark() ? 0.28 : 0.32) }
       : { backgroundColor: colors.background, boxShadow: paneGlassEdge() }),
   };
@@ -960,7 +969,7 @@ const LABEL = /(?:^|[\n。；;，,])[\s*+\-\d.)]*([A-Za-z][\w.-]*)\**\s*[:：](?
 /**
  * A "#746" is a GitHub PR or issue: "nsh #747" / "NSH#747" links to that repository when the channel has linked it
  * before; a bare "#747" to the one repository the message, or what it is about (`context`: a card's options, the
- * thread it belongs to), names. Code spans and existing Markdown links are left alone.
+ * thread it belongs to), names. Fenced code blocks, code spans and existing Markdown links are left alone.
  */
 function linkRepoRefs(text: string, context = ""): string {
   const known = reposIn(`${text}\n${context}`, new Map(knownRepos()));
@@ -991,17 +1000,44 @@ function linkRepoRefs(text: string, context = ""): string {
   marks.sort((a, b) => a[0] - b[0]);
   const near = (at: number) => { let s: string | null = null; for (const [i, slug] of marks) { if (i >= at) break; s = slug; } return s; };
   const url = (slug: string, n: string) => `https://github.com/${slug}/issues/${n}`;
-  let base = 0;
-  return text.split(/(`[^`\n]*`|\[[^\]\n]*\]\([^)\n]*\))/).map((part, i) => { const off = base; base += part.length; return i % 2 ? part : part.replace(
-    REF,
-    (all, pre: string, name: string | undefined, sp: string, n: string, at: number) => {
-      const slug = name && slugOf(name);
-      if (slug) return `${pre}[${name}${sp}#${n}](${url(slug, n)})`;
-      const repo = near(off + at + pre.length) ?? only;
-      if (!repo || (name && repoWord(name, sp))) return all;
-      return `${pre}${name ? name + sp : ""}[#${n}](${url(repo, n)})`;
-    },
-  ); }).join("");
+  const linkPlain = (seg: string, segBase: number) => {
+    let b = segBase;
+    return seg.split(/(`[^`\n]*`|\[[^\]\n]*\]\([^)\n]*\))/).map((part, i) => {
+      const off = b;
+      b += part.length;
+      return i % 2 ? part : part.replace(
+        REF,
+        (all, pre: string, name: string | undefined, sp: string, n: string, at: number) => {
+          const slug = name && slugOf(name);
+          if (slug) return `${pre}[${name}${sp}#${n}](${url(slug, n)})`;
+          const repo = near(off + at + pre.length) ?? only;
+          if (!repo || (name && repoWord(name, sp))) return all;
+          return `${pre}${name ? name + sp : ""}[#${n}](${url(repo, n)})`;
+        },
+      );
+    }).join("");
+  };
+  let fence: { ch: string; len: number } | null = null;
+  let out = "", pos = 0;
+  for (let at = 0; at < text.length; ) {
+    const nl = text.indexOf("\n", at);
+    const end = nl < 0 ? text.length : nl + 1;
+    const line = text.slice(at, nl < 0 ? text.length : nl);
+    const m = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?$/.exec(line);
+    if (!fence) {
+      if (m && (m[1][0] !== "`" || !m[2].includes("`"))) {
+        if (at > pos) out += linkPlain(text.slice(pos, at), pos);
+        fence = { ch: m[1][0], len: m[1].length };
+        pos = at;
+      }
+    } else if (m && m[1][0] === fence.ch && m[1].length >= fence.len && /^[ \t]*$/.test(m[2])) {
+      out += text.slice(pos, end);
+      fence = null;
+      pos = end;
+    }
+    at = end;
+  }
+  return pos < text.length ? out + (fence ? text.slice(pos) : linkPlain(text.slice(pos), pos)) : out;
 }
 
 /** The GitHub links of a message as it shows them, a bare "#747" included, as PR ids ("owner/repo#747"), each once. */
@@ -2097,7 +2133,7 @@ function Message(props: {
             style={{
               marginTop: 6,
               borderRadius: radius.card,
-              // the see-through pane is near the card's own color (macOS, Windows), so there the card is a wash over it
+              // the pane is near the card's own color (macOS, Windows), so there the card is a wash over it
               backgroundColor: windowMaterial ? cardFill() : colors.surface,
               opacity: 1,
               overflow: "hidden",
@@ -2623,20 +2659,11 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
     if (r.ok) older.set(r.data as TaskInfo); else missing.set(true);
   });
   const cancellable = () => ["active", "inbox", "nohost", "waiting", "parked", "blocked", "proposed"].includes(t()?.state ?? "");
-  const cancelling = signal(false);
-  async function cancel() {
-    if (!(await confirmEndTask(props.id, false, t()?.state === "active"))) return;
-    cancelling.set(true);
-    try { await props.hub.api("POST", "/api/tasks/cancel", { id: props.id }); }
-    catch { cancelling.set(false); }
-  }
+  // it ended: talked to again, it can be ended again
+  effect(() => { if (t() && !cancellable()) untracked(() => taskEnded(props.id)); });
+  const cancel = () => endTask(props.hub, props.id, false, t()?.state === "active");
   // the owner already finished it himself (merged by hand, …): end it as done, not cancelled
-  async function finish() {
-    if (!(await confirmEndTask(props.id, true, t()?.state === "active"))) return;
-    cancelling.set(true);
-    try { await props.hub.api("POST", "/api/tasks/cancel", { id: props.id, done: true }); }
-    catch { cancelling.set(false); }
-  }
+  const finish = () => endTask(props.hub, props.id, true, t()?.state === "active");
   // the task is its own conversation: what the owner and the team said about it, and a box to keep talking
   const saying = signal<HubEvent[]>([]);
   const talk = computed(() => {
@@ -2729,7 +2756,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   });
   cleanup(() => props.onFold?.(null));
   // Done and Cancel sit in the page's bar, with its other buttons; the state reads in the head, under the title.
-  const acts = computed(() => (cancelling() ? "busy" : cancellable() ? "open" : null));
+  const acts = computed(() => (!cancellable() ? null : endingTasks().has(props.id) ? "busy" : "open"));
   effect(() => {
     const a = acts();
     untracked(() => props.onActions?.(a === null ? null : { busy: a === "busy", finish: () => void finish(), cancel: () => void cancel() }));
@@ -2909,7 +2936,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
             </Each>
           </View>
         </If>
-        <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8, paddingLeft: 16, paddingRight: 8, paddingVertical: 8, ...composerGlass(taskFocused()) }}>
+        <View testID="task-composer-box" style={composerRow(taskFocused())}>
           <Input
             autoComplete="off"
             testID="task-composer"
@@ -2930,7 +2957,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
             onSubmit={() => void say()}
             placeholder={L(`Continue in ${props.id}…`, `在 ${props.id} 里继续说…`)}
             class="placeholder:text-faint"
-            style={{ flex: 1, minHeight: 36, maxHeight: 160, paddingVertical: 8, fontSize: 15, lineHeight: 21, color: colors.text, borderWidth: 0, backgroundColor: "transparent" }}
+            style={{ ...composerField(), maxHeight: 160 }}
           />
           <IconButton variant="primary" icon="arrow-up" label={L("Send", "发送")} shortcut="Enter" testID="task-send" disabled={!text().trim() && !files.list().length} onPress={() => void say()} />
         </View>
@@ -3151,11 +3178,32 @@ async function confirmEndTask(id: string, done: boolean, running: boolean): Prom
   return r.action === "end";
 }
 
+/** Tasks being ended from here, until they are: Done and Cancel take no second press, on the page and in the sidebar. */
+const endingTasks = signal<ReadonlyMap<string, symbol>>(new Map());
+const taskEnded = (id: string, press = untracked(endingTasks).get(id)) => {
+  if (press && untracked(endingTasks).get(id) === press) endingTasks.update((m) => { const next = new Map(m); next.delete(id); return next; });
+};
+/** Ends a task the owner confirms: canceled, or done. */
+async function endTask(hub: Hub, id: string, done: boolean, running: boolean): Promise<void> {
+  if (untracked(endingTasks).has(id) || !(await confirmEndTask(id, done, running)) || untracked(endingTasks).has(id)) return;
+  const press = Symbol(id);
+  endingTasks.update((m) => new Map(m).set(id, press));
+  const r = await hub.api("POST", "/api/tasks/cancel", done ? { id, done: true } : { id });
+  // a host that never took it up must not lock the buttons
+  if (r.ok) return void setTimeout(() => taskEnded(id, press), 120_000);
+  taskEnded(id);
+  await showAlert({
+    title: done ? L(`Could not mark ${id} as done`, `没能把 ${id} 标记为完成`) : L(`Could not cancel ${id}`, `没能取消 ${id}`),
+    description: r.status ? L(`The server returned ${r.status}. Try again.`, `服务器返回 ${r.status}，请重试。`) : L("Couldn’t reach the server. Try again.", "连不上服务器，请重试。"),
+    actions: [{ id: "ok", label: L("OK", "好") }],
+  });
+}
+
 /** How far the wide layout's floating sidebar sits from the window's edges. */
 const sidebarInset = 8;
 /**
  * A desktop window (macOS, Windows, Linux): the sidebar and a floating chat card on the window's base, with the compact
- * header row, the same layout on all three. macOS draws the base as its sidebar material and the card as Liquid Glass;
+ * header row, the same layout on all three. macOS fills the base and the card with plain colors;
  * Windows and Linux draw both as solid fills.
  */
 const desktopChrome = hasWindow && (platform.os === "macos" || platform.os === "windows" || platform.os === "linux");
@@ -3202,13 +3250,10 @@ function Sidebar(props: {
   const recentOpen = signal(false);
   const waits = computed(() => { const done = props.answered?.() ?? answeredIds(props.hub.events()); return waiting(s()).filter((d) => !done.has(d.id)); });
   // the sidebar's right-click menu: end a task that can't go on without opening it
-  const endTask = async (id: string, done: boolean) => {
-    const running = (s()?.active ?? []).some((a) => a.id === id);
-    if (await confirmEndTask(id, done, running)) await props.hub.api("POST", "/api/tasks/cancel", done ? { id, done: true } : { id }).catch(() => {});
-  };
+  const end = (id: string, done: boolean) => void endTask(props.hub, id, done, (s()?.active ?? []).some((a) => a.id === id));
   const taskItems = (id: string) => [
-    <MenuRow testID={`side-done-${id}`} icon="check" label={L("Mark as done", "标记完成")} onSelect={() => void endTask(id, true)} />,
-    <MenuRow testID={`side-cancel-${id}`} icon="close" danger label={L("Cancel task", "取消任务")} onSelect={() => void endTask(id, false)} />,
+    <MenuRow testID={`side-done-${id}`} icon="check" label={L("Mark as done", "标记完成")} disabled={endingTasks().has(id)} onSelect={() => end(id, true)} />,
+    <MenuRow testID={`side-cancel-${id}`} icon="close" danger label={L("Cancel task", "取消任务")} disabled={endingTasks().has(id)} onSelect={() => end(id, false)} />,
   ];
   const queue = () => {
     const q = s()?.tasks;
@@ -7406,8 +7451,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     if (list >= 0 && routes.some((r, i) => i > list && r.name === "pr")) nav.setRoutes(routes.filter((r, i) => i < list || r.name !== "pr"));
   });
   /**
-   * macOS, wide: the chat floats as a pane of clear Liquid Glass inset from the window's edges, on the window's glass (the
-   * sidebar material), with no fill of its own, a faint hairline rim drawing its edge, and no shadow (a shadow under a
+   * macOS, wide: the chat floats as a pane inset from the window's edges, on the window's base, both plain fills, a faint
+   * hairline rim drawing its edge, and no shadow (a shadow under a
    * see-through pane is a mask the window server redraws on every frame of a resize).
    */
   // The same card with the sidebar folded away, inset on its left too, so its bar and title do not move.
@@ -7903,6 +7948,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   const canSend = () => !!draft().trim() || attachments().length > 0;
   const compactComposer = () => !focused() && !draft() && !attachments().length && !replyTo() && speech() === "off";
   const answer = (ref: string, c: string) => {
+    if (untracked(answeredAll).has(ref)) return; // a second press before the card has locked
     clearNotification(ref);
     return send(`${ref} ${c}`, null, undefined, [], true);
   };
@@ -8675,7 +8721,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         // edge as from its top and bottom, give or take.
         paddingRight: (hasWindow ? titleBar().right : 0) + (macHead() ? 8 : wide() ? 16 : 8),
         borderBottomWidth: 0.5,
-        // In the floating pane a see-through hairline, as the pane's rim, so the glass shows through it too.
+        // In the floating pane a see-through hairline, as the pane's rim, so what is under it shows through.
         borderBottomColor: floating() ? alpha(colors.text, isDark() ? 0.1 : 0.06) : surfaceEdge(),
         backgroundColor: seeThrough(p.route) ? "transparent" : pageColor(p.route),
       }}
@@ -8808,15 +8854,9 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         if (!onChannel()) nav.popToRoot();
         void attachUris(uris);
       }}
-      // macOS and Windows: a tint over the window's material (the sidebar material, Acrylic), which shows through
-      // around the floating pane
-      style={{ flex: 1, flexDirection: "row", backgroundColor: windowMaterial ? alpha(colors.sidebar, platform.os === "macos" ? 0.6 : 0.93) : colors.sidebar, overflow: "hidden" }}
+      // Windows: a tint over the window's Acrylic, which shows through around the floating pane. macOS: a plain fill
+      style={{ flex: 1, flexDirection: "row", backgroundColor: platform.os === "macos" ? macWindowBase() : windowMaterial ? alpha(colors.sidebar, 0.93) : colors.sidebar, overflow: "hidden" }}
     >
-      <If when={platform.os === "macos" && hasWindow}>
-        {/* Liquid Glass over the window's material, behind the sidebar and around the floating pane; tinted enough to read
-            as the window's base, so the brighter pane and the selected row's raised capsule stand on it (as Rex's) */}
-        <View style={{ position: "absolute", top: 0, bottom: 0, left: 0, right: 0, ...glass(colors.sidebar, 0), backgroundColor: alpha(colors.sidebar, 0.45), borderWidth: 0, boxShadow: "none", pointerEvents: "none" }} />
-      </If>
       <If when={wide() && sidebarOpen()}>
         <View onTouchStartCapture={() => { if (platform.os === "macos" && focused()) composer?.blur(); }} style={{ width: size.sidebar, paddingTop: sidebarInset }}>{sidebar(false)}</View>
       </If>
@@ -8852,7 +8892,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
             headerRight={systemHeader && route === CHANNEL ? <View style={{ flexDirection: "row", alignItems: "center" }}><IconButton icon="sliders" label={L("Settings", "设置")} onPress={openTeam} testID="settings-top" /></View>
               : systemHeader && actsOf(route) ? <TaskActButtons acts={actsOf(route)!} /> : prBarOf(route)?.right()}
             // the page's own opaque fill is the system window's color (macOS's neutral #1e1e1e when dark), not the theme's: it
-            // would hide the pane's material and sit lighter than the cards on it
+            // would hide the pane's fill and sit lighter than the cards on it
             contentBackground={!seeThrough(route)}
             style={{ backgroundColor: seeThrough(route) ? "transparent" : pageColor(route) }}
             // phones: the system header in the page's color (Android's own is a Material grey, off the theme)
@@ -9512,10 +9552,11 @@ function App() {
     // folded sidebar alike, so they also sit inside the chat card's corner when it is folded; centred on the header
     // row (26 pt down).
     currentWindow().set({ title: "Noop", titleBar: { style: "hidden", height: size.bar, ...(platform.os === "macos" ? { controlsOffset: { x: 20, y: 19 } } : {}) } });
-    // The window's background is the system's material (`nsh.json` `window.backdrop`, which Windows needs when the
-    // window is made): macOS's sidebar material and Windows 11's Acrylic, what is behind the window blurred through it
-    // (Mica only tints the window with the wallpaper).
-    if (windowMaterial) currentWindow().set({ backdrop: platform.os === "windows" ? "popover" : "sidebar" });
+    // Windows 11: the window's background is Acrylic, what is behind the window blurred through it (Mica only tints the
+    // window with the wallpaper); `nsh.json` `window.backdrop` asks for a material, which Windows needs when the window is
+    // made. macOS drops it: the root's opaque fill hides it, yet the window server blurs every window behind this one
+    // for it on each frame, which halves the frame rate of a scroll.
+    if (windowMaterial) currentWindow().set({ backdrop: platform.os === "windows" ? "popover" : "none" });
     keepMainWindow();
   }
   Scrollbar.setTheme(scrollbarTheme);

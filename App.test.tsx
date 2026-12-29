@@ -564,6 +564,18 @@ describe("channel", () => {
     expect(app.shows("id:task-chip-T-0005 >> nth=2")).toBe(false);
   });
 
+  test("a task page's box on a phone keeps its text level with the send button", async () => {
+    const app = await open("./App.tsx", { storage: STORAGE, network: {
+      ...hub([]),
+      [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-0005", title: "修复登录页", agent: "dev", state: "done", created: ts(1), request: "请修复登录页", runs: [] } },
+    }, width: 390, height: 844, platform: "ios" });
+    await app.press("text:T-0005 >> nth=0");
+    await app.waitFor("id:task-composer");
+    const middle = (id: string) => { const b = app.layout(id)!; return b.y + b.height / 2; };
+    expect(middle("id:task-composer")).toBe(middle("id:task-send"));
+    expect(middle("id:task-composer")).toBe(middle("id:task-composer-box"));
+  });
+
   test("a task page is its conversation: what was said about it, and a box that adds to it", async () => {
     const posts: { text: string; reply_to?: string }[] = [];
     const said = [
@@ -866,6 +878,38 @@ describe("channel", () => {
     expect(app.openedUrls()).toEqual(["https://github.com/acme/core-api/issues/41", "https://github.com/acme/core-api/issues/42"]);
   });
 
+  test("refs inside fenced code blocks (including CRLF) stay verbatim; refs outside still link", async () => {
+    const thread = [
+      prDecision,
+      {
+        id: "e12", ts: ts(12), from: "lead@linux-box", kind: "notice", ref: "T-0130",
+        text: [
+          "Check #746",
+          "```ts",
+          "// nsh#8625 and #8626",
+          "```",
+          "~~~",
+          "// fixes #747",
+          "~~~",
+          "```txt\r",
+          "#748\r",
+          "```\r",
+          "After CRLF #749",
+        ].join("\n"),
+      },
+    ];
+    const app = await open("./App.tsx", { storage: STORAGE, network: hub([], thread), width: 1200, height: 800, platform: "macos" });
+    await app.waitFor("text:#746");
+    // Refs inside fences stay plain text (rendered, not pressable); refs outside still link.
+    expect(app.shows("text:#748")).toBe(true);
+    let pressedFenceRef = false;
+    try { await app.press("text:#748"); pressedFenceRef = true; } catch {}
+    expect(pressedFenceRef).toBe(false);
+    await app.press("text:#746");
+    await app.press("text:#749");
+    expect(app.openedUrls()).toEqual(["https://github.com/acme/nsh/issues/746", "https://github.com/acme/nsh/issues/749"]);
+  });
+
   test("a paragraph links each PR once: the bare URL after its ref is dropped", async () => {
     const thread = [
       { id: "e10", ts: ts(10), from: "reviewer@linux-box", kind: "notice", text: "已评审 NSH #1394 https://github.com/acme/nsh/pull/1394 ，没发现问题。" },
@@ -968,6 +1012,30 @@ describe("channel", () => {
     await app.press("id:side-done-T-0007");
     await app.waitUntil(() => cancels.length === 2);
     expect(cancels[1]).toEqual({ id: "T-0007", done: true });
+  });
+
+  test("ending a task locks its buttons until it ended; refused, they say so and work again", async () => {
+    let calls = 0, answer!: (r: { status?: number; body: unknown }) => void;
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: { ...hub([]), [`GET ${URL}/api/status`]: { body: { ...status, active: [{ ...status.active[0], state: "active" }] } }, [`POST ${URL}/api/tasks/cancel`]: () => { calls++; return new Promise<{ status?: number; body: unknown }>((ok) => { answer = ok; }); } },
+    });
+    const told: string[] = [];
+    app.onDialog((d) => { told.push(d.title ?? ""); return d.title === "Cancel T-0007?" ? "Cancel task" : "OK"; });
+    await app.waitFor("text:截图检查 gallery >> nth=0");
+    await app.press("text:截图检查 gallery >> nth=0");
+    await app.waitFor("id:cancel-task");
+    await app.press("id:cancel-task");
+    await app.waitUntil(() => calls === 1);
+    await app.waitUntil(() => !app.shows("id:cancel-task"));
+    await app.rightClick("text:截图检查 gallery >> nth=0");
+    await expect(app.press("id:side-cancel-T-0007")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+    await app.keyboard.press("escape");
+    answer({ status: 503, body: {} });
+    await app.waitFor("id:cancel-task");
+    await app.wait(300);
+    expect(told).toEqual(["Cancel T-0007?", "Could not cancel T-0007"]);
+    expect(calls).toBe(1);
   });
 
   test("Other instructions replies to the item from the composer", async () => {

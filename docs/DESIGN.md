@@ -6,12 +6,15 @@ legible. When a change here and the code disagree, fix one of them in the same c
 
 ## The window
 
-- The window's background is the system's material behind it, set in `nsh.json` (`window.backdrop`) so Windows has it
-  when the window is made (a backdrop set later does not make the window see-through there). At startup the app picks
-  the platform's material: macOS `sidebar`, Windows `popover` (Acrylic). Windows' Mica only tints the window with the
-  wallpaper and never shows what is behind it, so it does not give the see-through look.
-- `windowMaterial` in `App.tsx` is true on the desktops that have one (macOS, Windows). Linux has none: everything
-  there stays opaque.
+- On Windows the window's background is the system's material behind it, set in `nsh.json` (`window.backdrop`) so Windows
+  has it when the window is made (a backdrop set later does not make the window see-through there). At startup the app
+  picks `popover` (Acrylic). Windows' Mica only tints the window with the wallpaper and never shows what is behind it, so
+  it does not give the see-through look.
+- macOS and Linux windows are opaque, and macOS drops the material at startup. A window with a material makes the window
+  server draw and blur every window under it on each frame: a scroll ran at about 55 frames a second instead of about 118
+  on an M3. For the same reason no glass is as large as the window or a pane; keep it to the composer, pills and buttons.
+  The base and the pane are plain fills (`macWindowBase`, `macPaneFill` in `src/ui/glass.ts`), picked to match what glass
+  over `colors.sidebar` and `colors.background` gave: pick them again when those colors change.
 - No opaque fill may sit between the material and the content. On Windows the app root is transparent once signed in,
   and the pages that show the material (`seeThrough`: the channel, and the team settings on Windows) turn off
   `NavPage`'s `contentBackground` on every desktop. Its default fill is the system window's color, not the theme's: on
@@ -26,8 +29,6 @@ legible. When a change here and the code disagree, fix one of them in the same c
   | Chat pane, over the tint | `colors.background` at 0.25 dark / 0.3 light |
   | Pane rim | `colors.text` at 0.12 dark / 0.08 light: kept firm so the pane's edge stays clear |
 
-  macOS draws Liquid Glass instead (clear glass for the pane) and keeps its own values: the pane's wash is
-  `colors.background` at 0.6 dark / 0.7 light, so the channel reads as the same page as the opaque ones beside it.
 
 ## Pages on phones
 
@@ -68,6 +69,10 @@ legible. When a change here and the code disagree, fix one of them in the same c
 - A fade runs straight into the element after it, with no gap: the sidebar's account row sits right under the list's
   fade.
 - An edge with a hairline (a page header's bottom border, a dialog header with a border) needs no fade.
+- Text that is cut short ("Show more") fades into the surface it lies on; it is never cut through a line, and no hairline
+  parts it from its button. The button is there only when enough is hidden to be worth a press (`DESC_SLACK`).
+- What scrolls under a floating composer fades into the page before the window's edge, or cut lines of text show below the
+  capsule. On an opaque page a gradient of the page's color does it (`pr-composer-scrim`), with no mask on the scroll.
 - A view takes one mask. A scroll that fades at both ends takes the top fade on a view around it and the bottom fade
   on itself.
 

@@ -207,9 +207,19 @@ function shaMatches(recorded: string | undefined, current: string): boolean {
   return a.length >= 7 && (b.startsWith(a) || a.startsWith(b));
 }
 
-const NO_API_RE = /\bno\s+(?:public\s+)?api(?:\s+change)?\b|无\s*(?:public\s*)?api\s*(?:变更|改动)|api:\s*none/i;
+/** Ways a review says the public API stays as it is: "No new public API", "Public API: none", "no source/API change", "无公开 API 变化", "公开 API 不变". */
+const NO_API_RE = new RegExp([
+  String.raw`\b(?:no|without)\s+(?:(?:any|new|added|other|further|additional|app-facing)\s+)*(?:[\w-]+\s*\/\s*)*(?:public\s+api|api|pub\s+(?:name|item)s?)\b`,
+  String.raw`\bapi\b[^\n:：]{0,24}[:：]\s*\**\s*(?:none\b(?!\s+of)|no(?=\s*(?:$|[\n.,;(—-]|changes?\b|new\b|additions?\b))|n\/a|unchanged|无|没有)`,
+  String.raw`\bapi\s+(?:is\s+|stays\s+)?unchanged\b|\bapi\s+does\s+not\s+change\b`,
+  String.raw`(?:无|没有|未)(?:新增|新的|变更|改动|改变|增加|引入|涉及|任何|公开|对外|public|[\s/、或])*api`,
+  String.raw`不(?:涉及|改变|影响)(?:任何|公开|对外|public|\s)*api`,
+  String.raw`api\s*(?:不变|没变|没有变|无变|未变)`,
+].join("|"), "i");
 const API_CHANGE_RE = /\bpublic\s+api\b|\bnew\s+pub\b|\bapi\s+(?:card|shape|change|addition|breaking)\b|新增\s*(?:public\s*)?api|公开\s*api/i;
-const PERF_REGRESSION_RE = /(?:regression|slower|性能回退|变慢|zero\s+regression|not\s+accepted|costs?\s*\+|peak\s+memory|instructions\s*\+|could\s+not\s+measure|未实测)/i;
+const PERF_REGRESSION_RE = /(?:important\s*\(perf|important:[^\n]*\+\d+(?:\.\d+)?\s*%|regression|slower|性能回退|变慢|zero\s+regression|not\s+accepted|costs?\s*\+|peak\s+memory|instructions\s*\+|could\s+not\s+measure|未实测)/i;
+/** Words that match PERF_REGRESSION_RE and report no slowdown: a "regression test", "not a regression", "没有变慢". */
+const PERF_HARMLESS_RE = /\bregression[\s-]+(?:pixel\s+)?(?:tests?|fixtures?|coverage)\b|\bnot\s+a\s+regression\b|\bzero[\s-]+regression\s+rule\b|\b(?:not|no(?:\s+(?:case|row|shape|file)s?)?)\s+slower\b|\bpeak\s+memory\s+(?:is\s+)?(?:equal|unchanged|the\s+same|level|at\s+or\s+below)\b|(?:无|没有|未见?)(?:任何|场景|性能|\s)*(?:变慢|回退)/gi;
 const PERF_CLEAN_RE = /\b0\s+of\s+\d+\s+files?\s+slower\b|\ball\s+shapes\s*[≤<=]\s*main\b|无性能回退|no\s+(?:perf(?:ormance)?\s+)?regression/i;
 
 /** Parse `reviews/<owner>__<repo>#<n>.md` into the latest entry, all rounds, private report paths, and API/perf/security signals. */
@@ -219,6 +229,8 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
   reportPaths: string[];
   risks: PrRiskFlags;
   unreviewedHead?: boolean;
+  /** The entry `risks` were read from: an older round says nothing about what a later head changed. */
+  latestText?: string;
 } {
   const risks: PrRiskFlags = { apiChange: false, perfRegression: false };
   const rawSections = content.split(/^##\s+/m).slice(1);
@@ -285,24 +297,26 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
   // Latest decisive entry (or latest entry if none decisive)
   const latest = [...entries].reverse().find((e) => e.verdict !== "note") ?? entries.at(-1);
   if (latest) {
-    const latestText = latest.raw;
-    if (API_CHANGE_RE.test(latestText) && !NO_API_RE.test(latestText)) {
+    // The heading names the task, head and verdict, so it can raise a flag but is never the text shown for it.
+    const [heading = "", ...lines] = latest.raw.split("\n");
+    const saysApi = (l: string) => API_CHANGE_RE.test(l);
+    const saysSlower = (l: string) => PERF_REGRESSION_RE.test(l.replace(PERF_HARMLESS_RE, ""));
+    const shown = (l?: string) => l?.replace(/^-\s*/, "").trim().slice(0, 140);
+    if (!NO_API_RE.test(latest.raw) && [heading, ...lines].some(saysApi)) {
       risks.apiChange = true;
-      const line = latestText.split("\n").find((l) => API_CHANGE_RE.test(l) && !NO_API_RE.test(l));
-      risks.apiSummary = line?.replace(/^-\s*/, "").trim().slice(0, 140);
+      risks.apiSummary = shown(lines.find(saysApi));
     }
-    if (PERF_REGRESSION_RE.test(latestText) && !PERF_CLEAN_RE.test(latestText)) {
+    if (!PERF_CLEAN_RE.test(latest.raw) && [heading, ...lines].some(saysSlower)) {
       risks.perfRegression = true;
-      const line = latestText.split("\n").find((l) => PERF_REGRESSION_RE.test(l) && !PERF_CLEAN_RE.test(l));
-      risks.perfSummary = line?.replace(/^-\s*/, "").trim().slice(0, 140);
+      risks.perfSummary = shown(lines.find(saysSlower));
     }
     if (latest.matchesHead && !/NOT REVIEWED YET/i.test(latest.raw)) unreviewedHead = false;
   }
 
   const rounds = entries.map(({ raw: _, ...e }) => e).reverse().slice(0, 6);
   if (!latest) return { rounds, reportPaths: [...reportPaths], risks, unreviewedHead };
-  const { raw: _, ...entry } = latest;
-  return { entry, rounds, reportPaths: [...reportPaths], risks, unreviewedHead };
+  const { raw: latestText, ...entry } = latest;
+  return { entry, rounds, reportPaths: [...reportPaths], risks, unreviewedHead, latestText };
 }
 
 /** Also inspect PR body for explicit `## Public API` sections or slower perf rows when ledger didn't explicitly clear them. */
@@ -311,9 +325,10 @@ export function detectBodyRisks(body: string, base: PrRiskFlags, ledgerText = ""
   const ledgerClearsApi = NO_API_RE.test(ledgerText);
   if (!risks.apiChange && !ledgerClearsApi) {
     const apiSec = body.match(/^#{1,3}\s*Public API[^\n]*\n([\s\S]*?)(?=^#{1,3}\s|$)/im)?.[1]?.trim() ?? "";
-    if (apiSec && !/^(?:none|n\/a|无|no public api(?:\s+change)?\.?)$/i.test(apiSec.replace(/^[-*]\s*/, "").trim())) {
+    const first = apiSec.split("\n")[0].replace(/^[-*]\s*/, "").trim();
+    if (first && !NO_API_RE.test(first) && !/^\**(?:none\b(?!\s+of)|n\/a|unchanged|no(?:\s+(?:new\s+names?|changes?))?\W*$|无|没有)/i.test(first)) {
       risks.apiChange = true;
-      risks.apiSummary = apiSec.split("\n").map((l) => l.trim()).find(Boolean)?.slice(0, 140);
+      risks.apiSummary = first.slice(0, 140);
     }
   }
   return risks;
@@ -331,7 +346,7 @@ const PR_INDEX_FIELDS = `
   headRepository { nameWithOwner }
   repository { nameWithOwner squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed }
   labels(first: 10) { nodes { name } }
-  latestOpinionatedReviews(last: 5) { nodes { state submittedAt author { login } } }
+  latestOpinionatedReviews(last: 5) { nodes { state submittedAt author { login } commit { oid } } }
 `;
 
 /** Tier-2 detail fields: hydrated on-demand for discussions & CI checks (~400ms, excludes slow git test-merge `mergeable` which refreshes in background). */
@@ -518,7 +533,7 @@ function collectDiscussions(node: any): PrDiscussionItem[] {
 export function resolveReviewStatus(opts: {
   author: string;
   reviewDecision?: string | null;
-  opinionatedReviews?: { state?: string; author?: { login?: string }; submittedAt?: string }[];
+  opinionatedReviews?: { state?: string; author?: { login?: string }; submittedAt?: string; commit?: { oid?: string } | null }[];
   labels?: string[];
   ledger?: PrLedgerEntry;
   unreviewedHead?: boolean;
@@ -572,8 +587,11 @@ export function resolveReviewStatus(opts: {
     }
   }
 
+  // Pushed to since every Request Changes on it: the review has the next move.
+  const asked = realReviews.filter((r) => String(r.state ?? "").toUpperCase() === "CHANGES_REQUESTED");
+  const answered = status === "changes_requested" && source === "github" && asked.length > 0 && asked.every((r) => r.commit?.oid && r.commit.oid !== opts.headSha);
   const stale = Boolean(
-    opts.unreviewedHead ||
+    opts.unreviewedHead || answered ||
     (opts.ledger && opts.ledger.verdict !== "note" && !opts.ledger.matchesHead && source !== "github" && source !== "owner"),
   );
   const hasApprovedLabel = (opts.labels ?? []).some((l) => l.toLowerCase() === "approved");
@@ -720,7 +738,7 @@ export function normalizePrNode(
   const parsedLedger = ledgerRaw
     ? parseReviewLedger(ledgerRaw, headSha)
     : { rounds: [], reportPaths: [], risks: { apiChange: false, perfRegression: false } };
-  const risks = detectBodyRisks(body, parsedLedger.risks, ledgerRaw ?? "");
+  const risks = detectBodyRisks(body, parsedLedger.risks, parsedLedger.latestText);
 
   const resolved = resolveReviewStatus({
     author,
@@ -747,7 +765,8 @@ export function normalizePrNode(
     mergeableRaw === "MERGEABLE" || mergeableRaw === "CONFLICTING" ? mergeableRaw : "UNKNOWN";
 
   const nowMs = opts.nowMs ?? Date.now();
-  const lastTouch = Date.parse(String(commitNode?.committedDate ?? node.updatedAt ?? node.createdAt ?? ""));
+  // From the verdict: `updatedAt` moves with every comment, so it is only for one without a date.
+  const lastTouch = Date.parse(String(resolved.reviewedAt || commitNode?.committedDate || node.updatedAt || node.createdAt || ""));
   const staleRcDays =
     resolved.status === "changes_requested" && Number.isFinite(lastTouch)
       ? Math.max(0, Math.floor((nowMs - lastTouch) / 86_400_000))
@@ -1570,10 +1589,30 @@ export type OverridePrInput = {
   opId?: string;
 };
 
-export async function ownerOverridePr(
-  cfg: Cfg,
-  input: OverridePrInput,
-): Promise<{ ok: true; message: string; taskId?: string } | { ok: false; error: string }> {
+type OverrideResult = { ok: true; message: string; taskId?: string } | { ok: false; error: string };
+const overriding = new Map<string, { asked: string; run: Promise<OverrideResult> }>();
+
+/** The owner's own review of a PR. One at a time for a PR: the same press again (a second device, a double click) posts no
+ *  second review and asks no second agent. */
+export function ownerOverridePr(cfg: Cfg, input: OverridePrInput): Promise<OverrideResult> {
+  const prId = `${String(input.repo ?? "").trim().toLowerCase()}#${Number(input.number)}`;
+  const asked = JSON.stringify([input.status, String(input.reason ?? "").trim(), input.dispatchFix === true]);
+  const before = overriding.get(prId);
+  if (before?.asked === asked) {
+    return before.run.then((r) => {
+      if (input.opId) recordOp({ id: input.opId, prId, kind: "override", state: r.ok ? "done" : "error", message: r.ok ? r.message : r.error });
+      return r;
+    });
+  }
+  const run = (before?.run ?? Promise.resolve()).then(() => {}, () => {}).then(() => overridePr(cfg, input));
+  const entry = { asked, run };
+  overriding.set(prId, entry);
+  const over = () => { if (overriding.get(prId) === entry) overriding.delete(prId); };
+  run.then(over, over);
+  return run;
+}
+
+async function overridePr(cfg: Cfg, input: OverridePrInput): Promise<OverrideResult> {
   const repo = String(input.repo ?? "").trim().toLowerCase();
   const number = Number(input.number);
   const targetStatus = input.status;
@@ -1595,16 +1634,18 @@ export async function ownerOverridePr(
   const ownerGh = String(cfg.owner?.github ?? "").trim().toLowerCase();
   const isOwnPr = !!ownerGh && String(live.author?.login ?? "").toLowerCase() === ownerGh;
 
+  // The owner's words are for the team, never for GitHub: the PR says what was decided, and an agent writes the author why.
+  const explained = targetStatus === "changes_requested" && !!reason;
+  const said = targetStatus === "approved" ? "Approved by owner." : `Changes requested by owner.${explained ? " The details follow in a comment." : ""}`;
+
   // 1. Real GitHub review (when not own PR — GitHub forbids self-approve / self-request-changes; also gracefully fall back if owner.github is unset)
   const postOwnComment = async () => {
     const prefix = targetStatus === "approved" ? "✅" : "❌";
-    const text = reason || (targetStatus === "approved" ? "Approved by owner." : "Changes requested by owner.");
-    await ghExec(["pr", "comment", String(number), "-R", repo, "--body", `${prefix} ${text}`]);
+    await ghExec(["pr", "comment", String(number), "-R", repo, "--body", `${prefix} ${said}`]);
   };
   if (!isOwnPr) {
     const reviewArgs = ["pr", "review", String(number), "-R", repo, targetStatus === "approved" ? "--approve" : "--request-changes"];
-    const body = reason || (targetStatus === "approved" ? "Approved by owner." : "Changes requested by owner.");
-    reviewArgs.push("--body", body);
+    reviewArgs.push("--body", said);
     const rr = await ghExec(reviewArgs);
     if (rr.code !== 0) {
       const error = (rr.err || rr.out || "gh pr review failed").trim();
@@ -1674,12 +1715,20 @@ export async function ownerOverridePr(
     await _commitPush(`owner override ${prId}`).catch(() => {});
   });
 
+  // whoever is on the changes the owner asked for before stops
+  if (targetStatus === "approved") {
+    for (const asked of ["fix_review", "write_review"] as const) {
+      const id = findExistingPrTask(prId, asked, true);
+      if (id) await talkToTask(id, L(`${prId} is approved now. Stop here: no more commits, comments or reviews on it.`, `${prId} 已改为通过，到此为止：不再推送提交、评论或重新审查。`));
+    }
+  }
+
   let taskId: string | undefined;
-  if (input.dispatchFix && targetStatus === "changes_requested") {
+  if (targetStatus === "changes_requested" && (input.dispatchFix || explained)) {
     const act = await dispatchPrAction(cfg, {
       repo,
       number,
-      action: "custom",
+      action: input.dispatchFix ? "fix_review" : "write_review",
       note: reason ? `Owner requested changes on ${prId}: ${reason}` : `Follow up on owner's Request Changes for ${prId}.`,
     });
     if (act.ok) taskId = act.taskId;
@@ -1772,6 +1821,7 @@ function findExistingPrTask(prId: string, action: PrActionKind, exact = false): 
       const mentions = (ref: string) => hay.split(ref).slice(1).some((rest) => !/^\d/.test(rest)); // #74 is not #744
       if (meta.pr ? String(meta.pr).toLowerCase() !== target : !mentions(target) && !mentions(url)) continue;
       const does = taskPrAction(meta);
+      if (action === "custom") { if (meta.pr_action === "custom") return meta.id; continue; }
       // the title of a task asked for from a PR has the PR's own title in it, which says nothing about the work
       if (exact || does ? does === action || (!exact && coversPrAction(does, action))
         : action === "resolve_conflict" ? /conflict|冲突/i.test(meta.title ?? "") : action === "review" && /review|审查/i.test(meta.title ?? "")) return meta.id;
@@ -1782,8 +1832,8 @@ function findExistingPrTask(prId: string, action: PrActionKind, exact = false): 
 
 function pickAgentForAction(action: PrActionKind, repo: string): string {
   const has = (name: string) => existsSync(P("agents", name));
-  if (action === "review" && has("reviewer")) return "reviewer";
-  if ((action === "resolve_conflict" || action === "resolve_conflict_and_merge" || action === "fix_ci" || action === "followup_stale") &&
+  if ((action === "review" || action === "write_review") && has("reviewer")) return "reviewer";
+  if ((action === "resolve_conflict" || action === "resolve_conflict_and_merge" || action === "fix_ci" || action === "followup_stale" || action === "fix_review") &&
     /nsh|gpui|nex|omamail|cargo|quickjs/i.test(repo) && has("rust-maintainer")) return "rust-maintainer";
   return has("lead") ? "lead" : "lead";
 }
@@ -1802,6 +1852,7 @@ export type DispatchPrActionInput = {
 export async function dispatchPrAction(cfg: Cfg, input: DispatchPrActionInput): ReturnType<typeof dispatchPrTask> {
   const id = `${String(input.repo ?? "").trim().toLowerCase()}#${Number(input.number)}`;
   if (input.action !== "resolve_conflict_and_merge") return dispatchPrTask(cfg, input);
+  await dispatching.get(id)?.catch(() => {}); // an agent may just be being put on the conflicts
   const pr = getPrSnapshot().items.find((x) => x.id === id);
   const seen = /^[0-9a-f]{40}$/i.test(String(input.headSha ?? "")) ? String(input.headSha) : pr?.headSha;
   if (!seen) return { ok: false, error: L("Refresh the pull requests first.", "请先刷新 PR 列表。") };
@@ -1828,10 +1879,35 @@ export async function dispatchPrAction(cfg: Cfg, input: DispatchPrActionInput): 
   return r;
 }
 
-async function dispatchPrTask(
-  cfg: Cfg,
-  input: DispatchPrActionInput,
-): Promise<{ ok: true; taskId: string; reused?: boolean; message: string } | { ok: false; error: string }> {
+/** The owner's own words to an agent about a PR: they go to the one that is on it, and only it reads them. */
+const inOwnerWords = (action: PrActionKind) => action === "custom" || action === "fix_review" || action === "write_review";
+/** How a Request Changes reaches the PR's author. */
+const TELL_AUTHOR = `Tell the author what has to change, in one signed comment on the PR (skip what a comment there already covers). The owner's words are a private note to you: never quote, translate or paraphrase them line by line, and do not mention the owner's chat, Noop or internal notes. Check each point against the diff, then write it as a reviewer would: what is wrong, where (\`file:line\`), why, and what would settle it, politely and in English unless the PR's discussion is in another language. The same goes for whatever the owner adds to this task later. If the owner has approved the PR meanwhile, stop.`;
+
+type DispatchResult = { ok: true; taskId: string; reused?: boolean; message: string } | { ok: false; error: string };
+
+/** Adds the owner's words to a task. False when it does not take them: one that waits on a card would take them for the
+ *  answer to a question the owner has not seen. The daemon's own way also wakes the machine that has the task. */
+let talkToTask = async (id: string, text: string): Promise<boolean> => {
+  const state = ["inbox", "active", "waiting"].find((s) => existsSync(P("tasks", s, `${id}.md`)));
+  if (state) (await import("./brain")).addFollowUp(P("tasks", state, `${id}.md`), text, state === "waiting");
+  return !!state;
+};
+export function setPrTaskTalk(fn: typeof talkToTask) { talkToTask = fn; }
+
+const dispatching = new Map<string, Promise<unknown>>();
+/** One at a time for a PR: a task is found by its file, which the press before this one may not have written yet. */
+function dispatchPrTask(cfg: Cfg, input: DispatchPrActionInput): Promise<DispatchResult> {
+  if (input.action === "cancel_merge") return dispatchPrTaskNow(cfg, input);
+  const id = `${String(input.repo ?? "").trim().toLowerCase()}#${Number(input.number)}`;
+  const run = (dispatching.get(id) ?? Promise.resolve()).then(() => {}, () => {}).then(() => dispatchPrTaskNow(cfg, input));
+  dispatching.set(id, run);
+  const over = () => { if (dispatching.get(id) === run) dispatching.delete(id); };
+  run.then(over, over);
+  return run;
+}
+
+async function dispatchPrTaskNow(cfg: Cfg, input: DispatchPrActionInput): Promise<DispatchResult> {
   const repo = String(input.repo ?? "").trim().toLowerCase();
   const number = Number(input.number);
   const action = input.action;
@@ -1851,11 +1927,22 @@ async function dispatchPrTask(
   }
 
   // Token-saving dedupe: reuse an existing active/queued task for the same PR & action
-  if (action !== "custom") {
+  if (!inOwnerWords(action)) {
     // only a task that hands over a commit can end in a merge, not any task about this PR's conflicts
     const existing = findExistingPrTask(prId, action, action === "resolve_conflict_and_merge");
     if (existing) {
       const message = L(`Already tracked by ${existing}`, `已在任务 ${existing} 中处理`);
+      recordOp({ id: opId, prId, kind: "action", state: "done", message, taskId: existing });
+      return { ok: true, taskId: existing, reused: true, message };
+    }
+  }
+
+  // the owner's own words go to the agent that is on it: a second one would work on the same branch
+  if (inOwnerWords(action) && note) {
+    const existing = findExistingPrTask(prId, action);
+    if (existing && await talkToTask(existing, note)) {
+      cachedLinks = null;
+      const message = L(`Passed on to ${existing}`, `已转告 ${existing}`);
       recordOp({ id: opId, prId, kind: "action", state: "done", message, taskId: existing });
       return { ok: true, taskId: existing, reused: true, message };
     }
@@ -1908,7 +1995,32 @@ ${ledgerNote}
 1. Inspect the PR diff, discussion, and \`reviews/${repo.replace("/", "__")}#${number}.md\` against latest \`${baseRef}\`.
 2. Decide whether the PR is still feasible and needed:
    - **If obsolete, already superseded on \`${baseRef}\`, or unfeasible**: DO NOT close unilaterally — send a concise \`needs_decision\` recommending Close with a 1-sentence reason.
-   - **If feasible**: check \`maintainerCanModify\` and read outside code per security policy first; push small, clean fixes/tests/conflict merges directly to the PR branch (no new/changed public API without owner sign-off), leave one signed English comment summarizing the changes, and move the PR to \`✅ Approve\`.${note ? `\n\n## Owner note\n${note}` : ""}`;
+   - **If feasible**: check \`maintainerCanModify\` and read outside code per security policy first; push small, clean fixes/tests/conflict merges directly to the PR branch (no new/changed public API without owner sign-off), leave one signed English comment summarizing the changes, and move the PR to \`✅ Approve\`.
+3. If the owner adds what they want changed: ${TELL_AUTHOR}${note ? `\n\n## Owner note\n${note}` : ""}`;
+  } else if (action === "fix_review") {
+    const writer = findExistingPrTask(prId, "write_review", true);
+    const ledgerFile = `reviews/${repo.replace("/", "__")}#${number}.md`;
+    title = L(`Make the requested changes on ${prId}${titleSuffix}`, `按意见修改 ${prId}${titleSuffix}`);
+    body = `The owner set ${prUrl} (${prId}, head \`${headSha.slice(0, 12) || "latest"}\`) to Request Changes and wants it fixed.
+
+## What the owner asked for
+${note || "See the latest review."}
+
+1. Read the PR diff, its discussion and \`${ledgerFile}\` against the latest \`${baseRef}\`. Read outside code per the security policy before running it.
+2. ${TELL_AUTHOR}${writer ? ` ${writer} is already writing to the author about what the owner asked for before: leave that to it.` : ""} Say that a fix is on its way if you can push one.
+3. Fix every point on the PR branch (merge \`origin/${baseRef}\`, never rebase or force-push; no new or changed public API without the owner's sign-off), verify locally with before/after evidence, push, and leave one short signed English comment on what changed.
+4. If the branch does not take pushes (\`maintainerCanModify\`), or a point needs a decision, say so and stop via \`needs_decision\`.
+5. Once pushed, have the PR reviewed again (a follow-up for the \`reviewer\` agent when there is one) per \`policies/review.md\`, so the review state and labels match the new head. Never merge it. Return \`done\` then; do not wait for CI or the merge.`;
+  } else if (action === "write_review") {
+    title = L(`Tell the author what to change on ${prId}${titleSuffix}`, `把修改意见写给 ${prId} 的作者${titleSuffix}`);
+    body = `The owner set ${prUrl} (${prId}, head \`${headSha.slice(0, 12) || "latest"}\`) to Request Changes. GitHub shows the state without a reason so far.
+
+## What the owner asked for
+${note}
+
+1. Read the PR diff, its discussion and \`reviews/${repo.replace("/", "__")}#${number}.md\`.
+2. ${TELL_AUTHOR}
+3. Leave the PR's code, review state and labels as they are; the author makes the changes. If the owner's words cannot be turned into a concrete request, ask via \`needs_decision\` instead of guessing.`;
   } else if (action === "review") {
     title = L(`Review ${prId}${titleSuffix}`, `审查 ${prId}${titleSuffix}`);
     body = `Owner requested a thorough review of ${prUrl} (${prId}, head \`${headSha.slice(0, 12) || "latest"}\`).
