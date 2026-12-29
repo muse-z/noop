@@ -108,3 +108,9 @@ test("release disclosures can be opened and closed", async () => {
   await app.press("Contributors");
   expect(app.shows("@huacnlee @mizoreww @wabzqem")).toBe(false);
 });
+
+test("a titled result is a title, a conclusion and a list", () => {
+  const doc = parseHubMarkdown("*Noop 框架：可接管（D-0008=B）*\n\nherdr 镜像已装好\n\n- 代码：`ea44704` 已推送\n- 待验证：daemon 重启");
+  expect(doc.blocks.map((b) => b.type)).toEqual(["paragraph", "paragraph", "list"]);
+  expect(JSON.stringify(doc.blocks[0])).toContain("emphasis");
+});

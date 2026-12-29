@@ -440,8 +440,8 @@ async function processTask(path: string, cfg: Cfg, host: string) {
       body + runNote + `\n**Waiting on:** ${res.waiting_on ?? "?"} (${w.kind === "human" ? "wakes on the owner's answer or an event" : `check again ${w.wake_at}`})\n`);
     // a stage finished before the wait: bring it to the main chat like a result, once per new summary (a recheck with nothing new stays quiet)
     if (waitProgressIsNew(answers ? { ...meta, wait_note: undefined } : meta, res)) {
-      const text = `${res.summary!.trim()}\n${L("Waiting on", "等待")}: ${res.waiting_on ?? "?"}`;
-      void notify(ownerWork && !meta.parent && meta.source === "owner@chat" ? text : `${meta.title}\n${text}`, cfg,
+      const text = `${res.summary!.trim()}\n\n${L("Waiting on", "等待")}: ${res.waiting_on ?? "?"}`;
+      void notify(ownerWork && !meta.parent && meta.source === "owner@chat" ? text : titled(meta.title, text), cfg,
         tellOwner ? { kind: "notice", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}` }
           : { kind: "system", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, quiet: true });
     }
@@ -460,21 +460,29 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     // the owner asked for this (and it is not an internal sub-step), or wrote on it → bring back the result
     if (res.status === "done" && !answers && !res.attachments?.length && !res.followups?.length && isNoChangeRoutine(meta.source, res.summary)) {} // journal only
     else if (res.status === "done" && (tellOwner || brief))
-      void notify(meta.source === "owner@chat" ? res.summary : `${meta.title}\n${res.summary}`, cfg, { kind: "notice", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, brief });
+      void notify(meta.source === "owner@chat" ? res.summary : titled(meta.title, res.summary), cfg, { kind: "notice", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, brief });
     // every other finished task (routines, follow-ups, sub-steps) → a quiet result line in the team channel, no push
     else if (res.status === "done")
-      void notify(`${meta.title}\n${res.summary}`, cfg, { kind: "system", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, quiet: true });
+      void notify(titled(meta.title, res.summary), cfg, { kind: "system", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, quiet: true });
     if (res.status !== "done") void track(handleFailure(meta, body, res.summary, out, cfg, host, brief));
   }
   await _commitPush(`[${host}] ${res.status} ${meta.id}: ${meta.title}`);
   });
 }
 
+/** A result under its task's title, as a paragraph of its own. One asterisk: bold in the app and in Slack, and `notify` doubles it for Discord. */
+export const titled = (title: string | undefined, text: string): string => {
+  const t = (title ?? "").replace(/\*/g, "").trim();
+  return t ? `*${t}*\n\n${text}` : text;
+};
+
 /** A parked run reports progress only when it says something new; the checkpoint fallback has nothing to report. */
 export function waitProgressIsNew(meta: Record<string, string | undefined>, res: Pick<Result, "summary" | "waiting_on">): boolean {
   const s = res.summary?.trim();
   if (!s || /^checkpoint saved/.test(res.waiting_on ?? "")) return false;
-  return s !== (meta.wait_note ?? "").trim();
+  // the note went through the task's front matter, which keeps no line breaks
+  const flat = (t: string) => t.replace(/\s+/g, " ").trim();
+  return flat(s) !== flat(meta.wait_note ?? "");
 }
 
 export function checkpointFallback(id: string, log: string, resumeAt = Date.now() + 5 * 60_000): Result {

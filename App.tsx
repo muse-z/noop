@@ -1068,7 +1068,7 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
         }}
         renderCustom={(node) => node.name === VIDEO ? <MarkdownVideo src={node.attributes?.src ?? ""} inline={!!node.attributes?.inline} doc={doc} /> : <Custom node={node} small={small} />}
         styles={{
-          root: { gap: 8 * k(), fontSize: fontSize(), lineHeight: lineHeight(), color: small ? colors.muted : colors.text },
+          root: { gap: (small ? 8 : 12) * k(), fontSize: fontSize(), lineHeight: lineHeight(), color: small ? colors.muted : colors.text },
           code: { fontFamily: MONO, fontSize: (small ? 13 : 14.5) * k(), color: colors.text, backgroundColor: alpha(colors.text, 0.07) },
           emphasis: { fontStyle: "normal", fontWeight: "600" },
           link: { color: linkColor(), textDecorationColor: token("link-underline") },

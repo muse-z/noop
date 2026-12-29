@@ -79,7 +79,7 @@ const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACT
   "wait_until": "event only, optional: ISO date the event is expected (e.g. the next release day); the latest fallback wake-up",
   "wait_minutes": 15,   // waiting only: latest time to wake you to check again (5-120)
   "wait_check": "waiting only: a quick read-only shell command whose exit code changes when the wait is over, e.g. gh pr checks 123 -R o/r (exits 8 while pending); the daemon runs it every few minutes and wakes you as soon as it changes",
-  "summary": "1-3 sentences: what you did / found (links to PRs, commits, files). For needs_decision this is all the owner reads before choosing: say what the PR / change does and what is at stake, the facts they need to choose (not why it needs them, they know)",
+  "summary": "what you did / found, laid out as described under Message layout below (links to PRs, commits, files). For needs_decision this is all the owner reads before choosing: say what the PR / change does and what is at stake, the facts they need to choose (not why it needs them, they know)",
   "question": "needs_decision only: one short sentence (under 30 characters) naming what the PR or change does and what to decide, e.g. ${L("gpui-fast #97 (faster scrolling): take the new API?", "gpui-fast #97 滚动提速：收新接口吗？")}; the owner sees several cards in a row, so never a wording that would fit another card with only the number changed; name PRs/issues with their full URL in summary and options",
   "options": ["A: <recommended> — consequence", "B: ... — consequence"],
   "recommendation": "A",
@@ -89,7 +89,13 @@ const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACT
   "channels": ["existing-slug", {"name": "New topic", "goal": "what it is for"}],   // see # Channels; [] when none fits
   "followups": [{"title": "...", "body": "...", "agent": "<agent id>", "priority": "normal", "difficulty": "hard if it needs deep engineering/design work", "requires": "a capability tag only when it cannot run elsewhere: os:macos (macOS), ios (iOS simulator), android (Android emulator), os:windows|windows-vm (Windows), bench (benchmarks). Use only these words, and one machine must have all of them; a need without a tag (a real phone) goes in the body; omit otherwise"}]
 }
-Write summary, question, options, and private internal notes (\`reviews/*.md\`, \`reports/*.md\`) in the owner's language (${L("English", "Simplified Chinese")} unless the owner writes otherwise), plain text, no emoji; keep identifiers, links and code as they are (public GitHub comments stay in the repo's language).
+Write summary, question, options, and private internal notes (\`reviews/*.md\`, \`reports/*.md\`) in the owner's language (${L("English", "Simplified Chinese")} unless the owner writes otherwise), no emoji; keep identifiers, links and code as they are (public GitHub comments stay in the repo's language).
+Message layout: the owner reads the summary in a chat column, so it must scan, not read as one block.
+- The first line is the conclusion in one short sentence, plain text without Markdown: lists and notifications show it alone.
+- One or two sentences are enough for a small result. With more to say, leave a blank line (\\n\\n in the JSON string) and add at most 5 "- " items, one fact each, starting with a short label and a colon (${L("- Not verified: the daemon has not restarted yet", "- 待验证：daemon 还没重启")}). What the owner must do comes first, what is not verified last. No nested lists, headings, tables or bold.
+- Put commits, paths, commands and config keys in \`backticks\`; leave PR / issue links and task / decision ids (T-0001, D-0001) bare, the app makes them links.
+- Leave out what the owner does not need to act or trust the result: backup paths, full test counts, how you got there. When it matters or runs long, attach it as a .md report. Avoid asides in brackets.
+A format the task or your profile asks for wins over this layout.
 Only use needs_decision after doing all preparation that does not depend on the answer.
 When what you did makes an open card pointless (yours or another agent's: you closed, merged or replaced the PR it asks about), withdraw it so the owner does not answer it for nothing: \`noop withdraw D-0001 "<one-line reason in the owner's language>"\`. It approves nothing and wakes the task that asked.
 A verification gap another machine can close (macOS real window, iOS/Android emulator, Windows): add that check as a followup with its \`requires\` tag and a definition of done, and name the open check in one short clause of the summary.

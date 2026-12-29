@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { checkpointFallback, checkpointRecoveryBody, due, recordRunLimit, validEvery, waitProgressIsNew } from "../src/cli";
+import { checkpointFallback, checkpointRecoveryBody, due, recordRunLimit, titled, validEvery, waitProgressIsNew } from "../src/cli";
 import { matches, P, signature, type Cfg } from "../src/core";
 import { dirtyPaths } from "../src/setup";
 import { RUN_LIMIT, buildPrompt, cliCommand, deadlinePrompt, parseResult, runAgent, runLimits, stripImages, planOf } from "../src/runner";
@@ -1457,6 +1457,25 @@ test("a parked run reports progress to the chat once per new summary", () => {
   expect(waitProgressIsNew({ wait_note: "old" }, { summary: "CI green, merge card next", waiting_on: "owner" })).toBe(true);
   expect(waitProgressIsNew({}, { summary: "", waiting_on: "CI" })).toBe(false);
   expect(waitProgressIsNew({}, checkpointFallback("T-1", "/tmp/r.log"))).toBe(false);
+});
+
+test("a parked run's list is not news again once the front matter flattened it", () => {
+  const summary = "PR is up\n\n- 待验证：CI\n- 代码：`abc1234`";
+  expect(waitProgressIsNew({ wait_note: summary.replace(/\n/g, " ") }, { summary, waiting_on: "CI" })).toBe(false);
+});
+
+test("a result's title is a paragraph of its own", () => {
+  expect(titled("Fix *the* click", "Done\n\n- a")).toBe("*Fix the click*\n\nDone\n\n- a");
+  expect(titled(undefined, "Done")).toBe("Done");
+});
+
+test("a run's summary keeps its list, without the daemon's notes after it", async () => {
+  const { parseTaskBody } = await import("../cloud/src/tools");
+  const { CHECKPOINT_NOTE } = await import("../src/waits");
+  const run = (s: string, after = "") => `\n\n## Run 2026-12-29T10:00:00Z · mac · claude\n**done** — ${s}\n${after}`;
+  const list = "Merged\n\n- 代码：`abc1234`\n- 待验证：重启";
+  const body = `Do it${run(list, "\n**Waiting on:** CI (check again soon)\n")}${run(list, "\n### Followups not created (over 8 per result)\n- **x** → lead\n")}${run(list, `${CHECKPOINT_NOTE}\n`)}${run("One line")}`;
+  expect(parseTaskBody("t", body).runs.map((r) => r.summary)).toEqual([list, list, list, "One line"]);
 });
 
 test("an update overrides local edits, commits and branches, keeping a copy of each", async () => {

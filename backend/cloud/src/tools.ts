@@ -104,8 +104,9 @@ export function parseTaskBody(title: string | undefined, body: string) {
   const own = body.split("\n## ")[0].split(/\n\n+/).filter((p) => !NOTE.test(p.trim()));
   const quote = own.join("\n\n").match(/(^|\n)> [\s\S]*?(?=\n\n[^>]|$)/)?.[0];
   const request = (quote ?? (own.join("\n\n") || title || "")).replace(/^> ?/gm, "").trim().slice(0, 1200);
-  const runs = [...body.matchAll(/## Run (\S+) · (\S+) · (\S+)\n\*\*(\w+)\*\* — ([^\n]*)/g)]
-    .map((r) => ({ ts: r[1], host: r[2], cli: r[3], status: r[4], summary: r[5] })).slice(-5);
+  // a summary runs over several lines (a conclusion, then a list), up to the daemon's own notes or the next section
+  const runs = [...body.matchAll(/## Run (\S+) · (\S+) · (\S+)\n\*\*(\w+)\*\* — ([\s\S]*?)(?=\n+(?:#{2,3} |\*\*Waiting on:\*\*|Checkpoint: )|$)/g)]
+    .map((r) => ({ ts: r[1], host: r[2], cli: r[3], status: r[4], summary: r[5].trim() })).slice(-5);
   return { request, runs };
 }
 
