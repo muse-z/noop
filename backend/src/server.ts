@@ -22,7 +22,7 @@ import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, a
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
-import { channelDigest, channelsView, parseTaskBody, taskHistory, taskInfo } from "../cloud/src/tools";
+import { channelDigest, channelsView, parseTaskBody, TASK_ID, taskHistory, taskInfo } from "../cloud/src/tools";
 import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
 import { type Brief, briefFeedback } from "./briefing";
@@ -107,6 +107,44 @@ const enqueue = (r: Inbound) => { queue([...pendingInbound(), r]); answerCame?.(
  * moments ago (the message may change that answer); `sentAt`: when the owner sent it (for latency). */
 type OwnerTask = (text: string, o: { reply?: string; answered?: string; sentAt?: string; thread?: boolean; channel?: string }) => Promise<void>;
 let ownerTask: OwnerTask | null = null;
+/** A herdr peer wrote on a task (POST /api/peer): the daemon wakes the task with it; "" = the task was not woken. */
+type PeerTask = (tid: string, from: string, text: string) => Promise<string>;
+let peerTask: PeerTask | null = null;
+export const setPeerTask = (fn: PeerTask) => { peerTask = fn; };
+const peerWakes = new Map<string, number[]>();
+/** At most PEER_WAKES_PER_HOUR wakes of one task by peers: two peers talking through a task cannot loop forever. */
+export const PEER_WAKES_PER_HOUR = 3;
+export function peerWakeAllowed(tid: string, at = Date.now()): boolean {
+  const recent = (peerWakes.get(tid) ?? []).filter((t) => at - t < 3600_000);
+  if (recent.length >= PEER_WAKES_PER_HOUR) { peerWakes.set(tid, recent); return false; }
+  peerWakes.set(tid, [...recent, at]);
+  return true;
+}
+export const resetPeerWakes = () => peerWakes.clear();
+const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+
+/** A message from a local agent outside Noop (a herdr peer, via ~/.noop/bin/noop-say): shown in the chat as `<from>@herdr`,
+ *  and with `ref: T-…` it wakes that task like a note on it would, marked as not the owner's (never a card answer). */
+export async function handlePeerMessage(raw: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
+  const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const text = typeof b.text === "string" ? b.text.trim().slice(0, 4000) : "";
+  const from = typeof b.from === "string" ? b.from.replace(/[^\w\-./]/g, "").slice(0, 32) : "";
+  const ref = typeof b.ref === "string" && TASK_ID.test(b.ref) ? b.ref : undefined;
+  const id = typeof b.id === "string" && /^[\w-]{8,64}$/.test(b.id) ? b.id : undefined;
+  if (!text || !from) return { status: 400, body: { error: "from and text required" } };
+  if (b.ref !== undefined && b.ref !== null && b.ref !== "" && !ref) return { status: 400, body: { error: "ref must be a task id like T-0075" } };
+  if (id) { const seen = feed("", Infinity).find((e) => e.id === id); if (seen) return { status: 200, body: { event: seen, woke: "" } }; }
+  const event = appendEvent({ ...(id ? { id } : {}), from: `${from}@herdr`, kind: "notice", text, ...(ref ? { ref } : {}) });
+  let woke = "", note = "";
+  if (ref && peerTask) {
+    if (!peerWakeAllowed(ref)) note = `peers already wrote on ${ref} ${PEER_WAKES_PER_HOUR} times this hour; shown only`;
+    else {
+      try { woke = await peerTask(ref, `${from}@herdr`, text); } catch (e) { note = `shown, but waking ${ref} failed: ${String(e).slice(0, 200)}`; }
+      if (!woke && !note) note = `${ref} is not open or finished within 24h, or waits on the owner's card; shown only`;
+    }
+  }
+  return { status: 200, body: { event, woke, ...(note ? { note } : {}) } };
+}
 
 const today = () => new Date().toLocaleDateString("sv-SE");
 
@@ -775,6 +813,11 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         return json({ url: `/media/${name}` });
       }
       if (url.pathname === "/api/events" && req.method === "POST") return json(appendEvent(await req.json() as Event));
+      if (url.pathname === "/api/peer" && req.method === "POST") { // local agents only (herdr peers on this machine)
+        if (!LOOPBACK.has(srv.requestIP(req)?.address ?? "")) return json({ error: "local only" }, 403);
+        const r = await handlePeerMessage(await req.json().catch(() => null));
+        return json(r.body, r.status);
+      }
       if (url.pathname === "/api/messages" && req.method === "POST") {
         const { text = "", reply_to, attachments, thread: inThread, client_id, channel: inChannel } = (await req.json()) as { text?: string; reply_to?: string; attachments?: unknown; thread?: unknown; client_id?: unknown; channel?: unknown };
         const channel = typeof inChannel === "string" && inChannel ? channels().find((c) => c.slug === inChannel)?.slug : undefined;

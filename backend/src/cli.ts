@@ -34,8 +34,8 @@ import { githubStarved } from "./github";
 import { prMergeCmd, pushCmd } from "./merge";
 import { sharedSecrets } from "./secrets";
 import { doctor, visual } from "./visual";
-import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, setUpdateFleet, onAnswer, onSettingsSaved, startServer, status as hubStatus } from "./server";
-import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ClaudeModel, FallbackModel, systemPrompt, dataActs, localStore, githubItem, logBrain, think } from "./brain";
+import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, setPeerTask, setUpdateFleet, onAnswer, onSettingsSaved, startServer, status as hubStatus } from "./server";
+import { addFollowUp, isAck, PEER_MESSAGE, reopenTask, routeWithoutModel, type BrainOut, ClaudeModel, FallbackModel, systemPrompt, dataActs, localStore, githubItem, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";
 import { cloudDeploy, startCloudBridge } from "./cloud";
 import { setPrTaskTalk, startMergeQueue } from "./prs";
@@ -419,10 +419,13 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     `⚠ ${meta.id} 的 ${left.length} 条 followups 未建（${capped ? "已到跟进深度上限" : "超过每次 8 条"}）：${titles("；")}`));
   const runNote = `\n\n## Run ${now()} · ${host} · ${cli}\n**${res.status}** — ${res.summary}\n${checkpointed ? `${CHECKPOINT_NOTE}\n` : ""}${reported ? "" : dropped}`;
   if (existsSync(path)) unlinkSync(path);
-  if ((added.includes(FOLLOW_UP) || CORRECTION.test(added)) && !(delegated && children.length)) {
-    writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined }, body + runNote + added +
-      "\nThe owner added the follow-up above while you were working: handle the whole request including it.\n");
-    journal(host, `↻ ${meta.id} rerun with the owner's follow-up`);
+  if ((added.includes(FOLLOW_UP) || added.includes(PEER_MESSAGE) || CORRECTION.test(added)) && !(delegated && children.length)) {
+    const byOwner = OWNER_NOTE.test(added) || CORRECTION.test(added);
+    // a peer's words never run under an approval the owner gave for the earlier request (gates.ts)
+    writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, ...(byOwner ? {} : { gate_override: undefined }) }, body + runNote + added +
+      (byOwner ? "\nThe owner added the follow-up above while you were working: handle the whole request including it.\n"
+        : "\nA peer agent wrote the message above while you were working (not the owner): take it into account.\n"));
+    journal(host, `↻ ${meta.id} rerun with the ${byOwner ? "owner's follow-up" : "peer's message"}`);
     await _commitPush(`[${host}] ${meta.id} follow-up`);
     return;
   }
@@ -541,7 +544,7 @@ export const sameFollowup = <T extends FollowupScope>(open: T[], requested: Foll
       return false;
     if (!matchScope) return true;
     // An open task can already have run notes or re-requests appended to its original body.
-    const originalBody = (child.body ?? "").split(/\n\n## (?:Run \d{4}-\d{2}-\d{2}T|Decision D-|Re-requested by T-|Owner follow-up)/, 1)[0]!.trimEnd();
+    const originalBody = (child.body ?? "").split(/\n\n## (?:Run \d{4}-\d{2}-\d{2}T|Decision D-|Re-requested by T-|Owner follow-up|Peer message)/, 1)[0]!.trimEnd();
     return child.title === title && child.repo === repo && originalBody === body;
   });
 };
@@ -569,6 +572,7 @@ export const droppedFollowups = (dropped: NonNullable<Result["followups"]>, capp
 export const withoutDropped = (section: string): string => section.replace(/\n### Followups not created[^\n]*(?:\n(?:- \*\*|  )[^\n]*)*\n?/, "");
 
 const FOLLOW_UP = "## Owner follow-up";
+const OWNER_NOTE = /^## Owner follow-up /m; // a line start: a peer's quoted text ("> ## Owner follow-up") is not the owner
 const CORRECTION = /^## Owner correction to /m; // decisions.ts amendDecision
 
 /** Chat answers are dropped from the on-disk queue only after the loop: a restart mid-loop hands them to the next daemon
@@ -1497,6 +1501,31 @@ async function daemon(cfg: Cfg) {
     return "";
   });
   setPrTaskTalk(async (tid, text) => !!(await appendFollowUp(tid, text, false)));
+  // a herdr peer wrote on a task (POST /api/peer, ~/.noop/bin/noop-say --ref): wake it like a note on it, marked as not the owner's.
+  // Never a card answer (a task waiting on the owner's card stays), and a task finished over a day ago is not reopened.
+  setPeerTask((tid, from, text) => locked(async () => {
+    await _pull();
+    for (const dir of ["inbox", "active", "waiting", "blocked", "done", "failed"]) {
+      const f = P("tasks", dir, `${tid}.md`);
+      if (!existsSync(f)) continue;
+      const { meta } = readDoc(f);
+      if (dir === "blocked" && meta.decision && existsSync(P("decisions", "open", `${meta.decision}.md`))) return "";
+      if (dir === "blocked" || dir === "done" || dir === "failed") {
+        if (!(Date.now() - Date.parse(String(meta.finished ?? "")) < 24 * 3600_000)) return "";
+        reopenTask(f, text, from);
+        journal(host, `📨 ${tid} reopened by ${from}: ${text.slice(0, 80)}`);
+        await _commitPush(`[${host}] peer reopen ${tid}`);
+        queueMicrotask(() => void planInbox(cfg, host).then(wakeDaemon).catch(() => {}));
+        return String(meta.title ?? tid);
+      }
+      addFollowUp(f, text, dir === "waiting", from);
+      journal(host, `📨 ${tid} ${from} added${dir === "waiting" ? " (woken from waiting)" : ""}: ${text.slice(0, 80)}`);
+      await _commitPush(`[${host}] peer message ${tid}`);
+      if (dir === "waiting") queueMicrotask(() => void planInbox(cfg, host).then(wakeDaemon).catch(() => {}));
+      return String(meta.title ?? tid);
+    }
+    return "";
+  }));
   setUpdateFleet(() => locked(async () => {
     await _pull();
     mkdirSync(P("fleet"), { recursive: true });
