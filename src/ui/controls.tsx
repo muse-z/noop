@@ -11,7 +11,7 @@ import type { InputRef, JSX, ViewStyle } from "nsh";
 import { signal, Text, View } from "nsh";
 import { Input as BaseInput, NumberInput as BaseNumberInput, OtpInput, type OtpInputRef, Switch as BaseSwitch } from "nsh/base";
 import { Icon, type IconName } from "./icons";
-import { hasLiquidGlass, liquidGlassButton } from "./glass";
+import { glassSuccessInk, hasLiquidGlass, liquidGlassButton } from "./glass";
 import { alpha, colors, fieldFocus, focusRing, isDark, motion, tints } from "./theme";
 import { controlFont, controlMetrics, corner, duration, edge, fill, font, leading, press as give, size, space, touch } from "./tokens";
 import { follow, Spinner } from "./index";
@@ -69,7 +69,7 @@ export function Button(props: {
       case "primary":
         return colors.onAccent;
       case "success":
-        return colors.prApprovedFg;
+        return props.glass ? glassSuccessInk() : colors.prApprovedFg;
       case "tinted":
         return colors.accent;
       case "danger":
@@ -159,7 +159,7 @@ export function Button(props: {
       hoverStyle={hover()}
       activeStyle={idle() || props.checked ? undefined : { ...press(), transform: [{ scale: give.control }] }}
       // a primary button's fill is the ring's own tone, so its focus shows as the halo
-      focusStyle={focusRing(0, variant() === "primary" && !props.checked)}
+      focusVisibleStyle={focusRing(0, variant() === "primary" && !props.checked)}
       style={{
         minHeight: m().height,
         maxWidth: "100%",
@@ -251,7 +251,7 @@ export function IconButton(props: {
       tooltip={showTip() ? <Tooltip label={props.label} shortcut={props.shortcut} /> : undefined}
       hoverStyle={props.disabled ? undefined : primary() ? { opacity: 0.88 } : wash(fill.ghostHover)}
       activeStyle={props.disabled ? undefined : { ...(primary() ? { opacity: 0.78 } : wash(fill.ghostPress)), transform: [{ scale: give.control }] }}
-      focusStyle={focusRing()}
+      focusVisibleStyle={focusRing()}
       style={{
         width: box(),
         height: box(),
@@ -520,7 +520,7 @@ export function Switch(props: { checked: boolean; onChange: (checked: boolean) =
       activeStyle={{ opacity: 0.80 }}
       disabledStyle={{ opacity: DISABLED }}
       // The ring lies around the track, inside the room to press; a switch has no edge to tint, so the halo is the ring.
-      focusStyle={focusRing(-SWITCH_SLOP, true)}
+      focusVisibleStyle={focusRing(-SWITCH_SLOP, true)}
       style={{ margin: -SWITCH_SLOP, padding: SWITCH_SLOP, borderRadius: height / 2 + SWITCH_SLOP, cursor: "default" }}
       trackStyle={{
         width,

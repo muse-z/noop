@@ -16,7 +16,7 @@
  *   7. Balanced single-row bottom action bar with numbered shortcuts (`1 / 2 / 3`) that never wraps.
  */
 import type { HeaderItem, InputRef, JSX, ViewRef, ViewStyle } from "nsh";
-import { cleanup, computed, effect, Image, Keyboard, keyboardFrame, keymap, List, openUrl, reduceMotion, safeArea, Scroll, signal, Storage, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, Image, Keyboard, keyboardFrame, keymap, List, openUrl, reduceMotion, safeArea, Scroll, signal, Storage, Text, untracked, View, type ScrollRef } from "nsh";
 import { Dialog, Input as BaseInput, Menu, Submenu, TextView } from "nsh/base";
 import type { MenuItem } from "nsh/desktop";
 import { layers } from "../state/layers";
@@ -24,7 +24,7 @@ import { parseHubMarkdown } from "../state/markdown";
 import { VIDEO } from "../state/markdown-media";
 import { MarkdownImage, MarkdownVideo } from "../ui/markdown-media";
 import type { HubEvent } from "../state/hub";
-import { liquidGlassButton } from "../ui/glass";
+import { glassSuccessInk, liquidGlassButton } from "../ui/glass";
 import type { IconName } from "../ui/icons";
 import { menuBox, menuEnter, MenuPanel, menuRow, menuRowCorner, menuRowHover, MenuRow, MenuSep } from "../ui/menu";
 import { L } from "../state/i18n";
@@ -302,7 +302,7 @@ function EvidenceRow(props: {
       onPress={props.onPress}
       hoverStyle={props.onPress ? { backgroundColor: colors.glassHover } : undefined}
       activeStyle={props.onPress ? { backgroundColor: colors.glassPressed } : undefined}
-      focusStyle={props.onPress ? focusRing() : undefined}
+      focusVisibleStyle={props.onPress ? focusRing() : undefined}
       style={{
         minHeight: touch ? 52 : 48,
         paddingHorizontal: 16,
@@ -414,6 +414,20 @@ export function PrsPage(props: {
   const composerFocused = signal(false);
   const composerHeight = signal(66);
   const composerSending = signal(false);
+  // The chat follows its end as the keyboard comes and goes, as the main one does; read further up, it stays there.
+  let detailScroll: ScrollRef | undefined;
+  const detailAt = { offset: 0, viewport: 0, content: 0 };
+  // On its way there, it counts as there: a keyboard's suggestion bar changes the height again before the scroll ends.
+  let endingUntil = 0;
+  const chatToEnd = () => {
+    endingUntil = Date.now() + 500;
+    setTimeout(() => detailScroll?.scrollToEnd({ animated: !reduceMotion() }), 40);
+  };
+  effect(() => {
+    keyboardFrame().height;
+    // the sizes are still those from before the keyboard moved
+    if (untracked(detailTab) === "chat" && (Date.now() < endingUntil || detailAt.content - detailAt.offset - detailAt.viewport <= 24)) chatToEnd();
+  });
   const activeChatTaskId = signal<string | null>(null);
   const taskHistory = signal<{ id: string; events: HubEvent[]; decisions: string[]; loading: boolean }>({
     id: "",
@@ -709,6 +723,7 @@ export function PrsPage(props: {
       text,
     };
     localChat.update((arr) => [...arr, optimistic]);
+    chatToEnd();
 
     try {
       if (targetTaskId && b.onSendToTask) {
@@ -873,7 +888,7 @@ export function PrsPage(props: {
         onPress={() => props.onSelect(pr().id)}
         hoverStyle={isSel() ? undefined : { backgroundColor: alpha(colors.text, isDark() ? 0.045 : 0.03) }}
         activeStyle={{ backgroundColor: alpha(colors.text, isDark() ? 0.12 : 0.085) }}
-        focusStyle={focusRing()}
+        focusVisibleStyle={focusRing()}
         style={{
           flexDirection: "row",
           alignItems: "flex-start",
@@ -1139,7 +1154,7 @@ export function PrsPage(props: {
             onPress={() => pickFilter(filter() === "merging" ? "ready" : "merging")}
             hoverStyle={{ backgroundColor: alpha(colors.text, isDark() ? 0.08 : 0.05) }}
             activeStyle={{ backgroundColor: alpha(colors.text, isDark() ? 0.12 : 0.085) }}
-            focusStyle={focusRing()}
+            focusVisibleStyle={focusRing()}
             style={{
               flexDirection: "row",
               alignItems: "center",
@@ -1172,7 +1187,7 @@ export function PrsPage(props: {
                     accessibilityLabel={L("Switch repository", "切换项目")}
                     hoverStyle={{ backgroundColor: colors.glassHover }}
                     activeStyle={{ backgroundColor: colors.glassPressed }}
-                    focusStyle={focusRing()}
+                    focusVisibleStyle={focusRing()}
                     style={{
                       flexDirection: "row",
                       alignItems: "center",
@@ -1560,7 +1575,7 @@ export function PrsPage(props: {
                 accessibilityState={{ disabled: merging() || held() }}
                 onPress={() => !merging() && !held() && merge.confirm(pr())}
                 activeStyle={merging() || held() ? undefined : { transform: [{ scale: 0.98 }], opacity: 0.88 }}
-                focusStyle={focusRing()}
+                focusVisibleStyle={focusRing()}
                 style={{
                   minWidth: 92,
                   height: touch ? 34 : 30,
@@ -1575,9 +1590,9 @@ export function PrsPage(props: {
                 }}
               >
                 <If when={merging()}>
-                  <Spinner size={12} tint={colors.prApprovedFg} />
+                  <Spinner size={12} tint={glassSuccessInk()} />
                 </If>
-                <Text style={{ fontSize: 13, fontWeight: "600", color: colors.prApprovedFg, numberOfLines: 1 }}>
+                <Text style={{ fontSize: 13, fontWeight: "600", color: glassSuccessInk(), numberOfLines: 1 }}>
                   {merging() ? mergeLabel(pr()) : L("Merge", "合并")}
                 </Text>
               </View>
@@ -1617,7 +1632,7 @@ export function PrsPage(props: {
               onMouseLeave={() => splitHover.set(null)}
               hoverStyle={solving() ? undefined : { backgroundColor: isDark() ? "rgba(0,0,0,0.10)" : "rgba(255,255,255,0.14)" }}
               activeStyle={solving() ? undefined : { opacity: 0.82 }}
-              focusStyle={focusRing()}
+              focusVisibleStyle={focusRing()}
               style={{
                 flexDirection: "row",
                 alignItems: "center",
@@ -1665,7 +1680,7 @@ export function PrsPage(props: {
                   onMouseLeave={() => splitHover.set(null)}
                   hoverStyle={{ backgroundColor: solving() ? alpha(colors.text, 0.07) : isDark() ? "rgba(0,0,0,0.10)" : "rgba(255,255,255,0.14)" }}
                   activeStyle={{ opacity: 0.78 }}
-                  focusStyle={focusRing()}
+                  focusVisibleStyle={focusRing()}
                   style={{
                     height: "100%",
                     paddingLeft: 7,
@@ -1703,7 +1718,7 @@ export function PrsPage(props: {
               testID="pr-more-btn"
               accessibilityLabel={L("More actions", "更多操作")}
               activeStyle={{ transform: [{ scale: 0.96 }] }}
-              focusStyle={focusRing()}
+              focusVisibleStyle={focusRing()}
               style={{
                 width: touch ? 34 : 30,
                 height: touch ? 34 : 30,
@@ -1860,6 +1875,9 @@ export function PrsPage(props: {
     );
 
     return (
+      // Ends above the keyboard, as the channel does: else iOS moves the whole page up to clear the composer, and the title,
+      // the tabs and the first messages go behind the bar, where no scrolling brings them back.
+      <View style={{ flex: 1, minWidth: 0, backgroundColor: colors.background, paddingBottom: keyboardFrame().height }}>
       <View testID="prs-detail" style={{ flex: 1, minWidth: 0, overflow: "hidden", backgroundColor: colors.background }}>
         {/* Pinned Sticky Top Header: Author/Meta + PR Title + Status + Compact Tabs */}
         <View
@@ -2011,9 +2029,14 @@ export function PrsPage(props: {
         {/* No fading edges: the header's hairline ends the top, and the scrim under the composer the bottom. */}
         <Scroll
           testID="pr-detail-scroll"
+          ref={(r) => { detailScroll = r; detailAt.offset = 0; endingUntil = 0; }}
+          onLayout={({ bounds }) => { detailAt.viewport = bounds.size.height; }}
+          onScroll={(ev) => { detailAt.offset = ev.offset.y; }}
+          keyboardShouldPersistTaps="handled"
           style={{ flex: 1, minWidth: 0 }}
         >
           <View
+            onLayout={({ bounds }) => { detailAt.content = bounds.size.height; }}
             style={{
               width: "100%",
               // the padding is inside here, and outside the header's and the composer's column: the three share their edges
@@ -2067,7 +2090,7 @@ export function PrsPage(props: {
               role="button"
               onPress={() => b.onOpenTask(pr().activeTask!.id)}
               hoverStyle={{ opacity: 0.92 }}
-              focusStyle={focusRing()}
+              focusVisibleStyle={focusRing()}
               style={{
                 flexDirection: "row",
                 alignItems: "center",
@@ -2113,7 +2136,7 @@ export function PrsPage(props: {
                       <View
                         role="button"
                         onPress={() => roundsExpanded.set(!roundsExpanded())}
-                        focusStyle={focusRing()}
+                        focusVisibleStyle={focusRing()}
                         style={{ marginLeft: "auto", cursor: "default" }}
                       >
                         <Text style={{ fontSize: 12, fontWeight: "500", color: colors.accent }}>
@@ -2231,7 +2254,7 @@ export function PrsPage(props: {
                     onMouseEnter={() => descHover.set(true)}
                     onMouseLeave={() => descHover.set(false)}
                     activeStyle={{ opacity: 0.7 }}
-                    focusStyle={focusRing()}
+                    focusVisibleStyle={focusRing()}
                     style={{
                       flexDirection: "row",
                       alignItems: "center",
@@ -2338,7 +2361,7 @@ export function PrsPage(props: {
                           testID={`pr-chat-task-${t().id}`}
                           onPress={() => activeChatTaskId.set(t().id)}
                           hoverStyle={{ opacity: 0.85 }}
-                          focusStyle={focusRing()}
+                          focusVisibleStyle={focusRing()}
                           style={{
                             flexDirection: "row",
                             alignItems: "center",
@@ -2366,7 +2389,7 @@ export function PrsPage(props: {
                       testID="pr-chat-open-task"
                       onPress={() => b.onOpenTask(focusedTaskId())}
                       hoverStyle={{ opacity: 0.8 }}
-                      focusStyle={focusRing()}
+                      focusVisibleStyle={focusRing()}
                       style={{ marginLeft: "auto", flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 4, paddingHorizontal: 6, cursor: "default" }}
                     >
                       <Text style={{ fontSize: 12, fontWeight: "500", color: colors.accent }}>
@@ -2734,6 +2757,7 @@ export function PrsPage(props: {
             </View>
           </Dialog>
         </If>
+      </View>
       </View>
     );
   };

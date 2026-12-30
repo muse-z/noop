@@ -576,6 +576,22 @@ describe("channel", () => {
     expect(middle("id:task-composer")).toBe(middle("id:task-composer-box"));
   });
 
+  test("with the keyboard up, a task page ends above it: its head stays in reach", async () => {
+    const app = await open("./App.tsx", { storage: STORAGE, network: {
+      ...hub([]),
+      [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-0005", title: "修复登录页", agent: "dev", state: "done", created: ts(1), request: "请修复登录页", runs: [] } },
+    }, width: 390, height: 844, platform: "ios" });
+    await app.press("text:T-0005 >> nth=0");
+    await app.waitFor("id:task-composer");
+    const head = app.layout("id:task-head")!.y;
+    await app.type("id:task-composer", "a");
+    await app.setKeyboardHeight(336);
+    const bottom = (id: string) => { const b = app.layout(id)!; return b.y + b.height; };
+    await app.waitUntil(() => bottom("id:task-composer-box") <= 844 - 336);
+    expect(bottom("id:task-page")).toBeLessThanOrEqual(844 - 336);
+    expect(app.layout("id:task-head")!.y).toBe(head);
+  });
+
   test("a task page is its conversation: what was said about it, and a box that adds to it", async () => {
     const posts: { text: string; reply_to?: string }[] = [];
     const said = [
@@ -778,7 +794,6 @@ describe("channel", () => {
     expect(app.value("id:task-composer")).toBe("草稿a");
     await app.press("id:doc-attachment");
     await app.waitUntil(() => app.shows("text:Copy works on every page."));
-    await app.type("id:task-composer", "草稿");
     const draft = app.value("id:task-composer");
     await app.drag("text:Copy works on every page.", { x: 40, y: 0 });
     await app.keyboard.press("c");
@@ -803,7 +818,6 @@ describe("channel", () => {
     // the report stays closed until the user opens it
     await app.press("id:doc-attachment");
     await app.waitUntil(() => app.shows("text:All strings are translated."));
-    await app.type("id:composer", "草稿");
     const again = app.value("id:composer");
     await app.drag("text:All strings are translated.", { x: 40, y: 0 });
     await app.keyboard.press("y");
@@ -1761,6 +1775,36 @@ describe("images", () => {
     expect(app.shows("id:composer")).toBe(true);
   });
 
+  for (const platform of ["macos", "linux"] as const) {
+    test(`a report opened with the mouse shows no focus ring on its toolbar until Tab (${platform})`, async () => {
+      const report = { id: "r1", ts: ts(8), from: "lead@mac", kind: "notice", text: "推送通知梳理完成", attachments: ["/media/1762650000000-push-notifications.md"] };
+      const app = await open("./App.tsx", {
+        ...desk, platform,
+        network: { ...hub([], [report]), [`GET ${URL}/media/*`]: { body: "# T-9170 Push notifications" } },
+      });
+      const ringed = () => ["zoom-out", "zoom-in", "download", "expand", "close"].filter((id) => app.viewStyle(`id:doc-${id}`)?.borderColors?.some((c) => !c.endsWith("00")));
+      await app.waitFor("id:doc-attachment");
+      await app.type("id:composer", "草稿");
+      await app.press("id:doc-attachment");
+      await app.waitUntil(() => app.shows("text:T-9170 Push notifications"));
+      expect(ringed()).toEqual([]);
+      // keys that move no focus light nothing up, and what is typed does not reach the composer behind the dialog
+      await app.keyboard.press("ArrowDown");
+      await app.keyboard.press("a");
+      expect(ringed()).toEqual([]);
+      expect(app.value("id:composer")).toBe("草稿");
+      // a press on a button is the pointer's focus: no ring either
+      await app.press("id:doc-zoom-in");
+      await app.waitUntil(() => app.shows("text:113%"));
+      expect(ringed()).toEqual([]);
+      await app.keyboard.press("Tab");
+      await app.waitUntil(() => ringed().length === 1);
+      await app.keyboard.press("Escape");
+      await app.waitUntil(() => !app.shows("id:doc-reader"));
+      expect(app.value("id:composer")).toBe("草稿");
+    });
+  }
+
   test("the Reports page under the main chat lists every report, shows the newest and switches between them", async () => {
     const old = { id: "r0", ts: new Date(Date.now() - 8 * 86_400_000).toISOString(), from: "lead@mac", kind: "notice", text: "旧报告", attachments: ["/media/1762000000000-stale.md"] };
     const first = { id: "r1", ts: ts(6), from: "lead@mac", kind: "notice", text: "第一份", attachments: ["/media/1762650000000-alpha.md"] };
@@ -2375,9 +2419,167 @@ describe("team settings", () => {
     await app.waitFor("id:tags-row-mini");
     await app.type("id:tags-mini", "Android, windows-vm");
     expect(puts).toEqual([]); // typing stays a draft
-    await app.press("id:tags-save");
+    await app.press("id:tags-mini-save");
     await app.waitUntil(() => puts.length === 1);
     expect(puts).toEqual([{ fleet: { host_tags: { mini: ["android", "windows-vm"] } } }]);
+  });
+
+  /** A hub whose settings saves can be refused or held back, and whose view merges what was saved, as the Worker's does. */
+  function tagHub(gate: { fail?: boolean; hold?: Promise<void> }, puts: any[]) {
+    const deep = (a: any, b: any): any => { const o = { ...a }; for (const [k, v] of Object.entries(b ?? {})) o[k] = v && typeof v === "object" && !Array.isArray(v) ? deep(o[k] ?? {}, v) : v; return o; };
+    let view: any = { current: {}, effective: { agents: [], autonomy: "onboarding", routines: [], max_parallel: 2,
+      slack: { state: "off", received: 0, replied: 0, rules: { enabled: false, channels: [], daily_limit: 10, signature: "" } },
+      hosts: [{ host: "mini", priority: 0, primary: true, tags: ["ios"], caps: ["os:macos", "ios"] }, { host: "box", priority: 0, tags: ["bench"], caps: ["os:linux", "bench"] }] }, options: { clis: [], autonomy: [] } };
+    return {
+      ...hub([]),
+      [`GET ${URL}/api/settings`]: () => ({ body: view }),
+      [`PUT ${URL}/api/settings`]: async (r: { body?: string | null }) => {
+        const patch = JSON.parse(r.body!);
+        puts.push(patch);
+        if (gate.hold) await gate.hold;
+        if (gate.fail) return { status: 502, body: {} };
+        view = { ...view, current: deep(view.current, patch) };
+        return { body: view };
+      },
+    };
+  }
+  const openParallel = async (app: any) => {
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-parallel");
+    await app.waitFor("id:tags-row-mini");
+  };
+
+  test("a refused save keeps the machine tags and priority that were typed", async () => {
+    const gate: { fail?: boolean } = { fail: true }, puts: any[] = [];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: tagHub(gate, puts) });
+    await openParallel(app);
+    await app.type("id:tags-mini", ", gpu");
+    await app.press("id:tags-mini-save");
+    await app.waitFor("id:settings-toast-failed"); // said where the eye is, not only at the top of the page
+    expect(app.value("id:tags-mini")).toBe("ios, gpu");
+    await app.press("label:Dismiss");
+    await app.waitUntil(() => !app.shows("id:settings-toast-failed"));
+    await app.press("id:priority-mini-inc");
+    await app.press("id:priority-save");
+    await app.waitUntil(() => puts.length === 2);
+    await app.waitFor("id:settings-toast-failed");
+    await app.press("label:Dismiss");
+    await app.waitUntil(() => !app.shows("id:settings-toast-failed"));
+    await app.waitFor("id:priority-save"); // still there to press again
+    gate.fail = false;
+    await app.press("id:tags-mini-save");
+    await app.waitUntil(() => !app.shows("id:tags-mini-save"));
+    expect(app.value("id:tags-mini")).toBe("ios, gpu");
+    await app.press("id:priority-save");
+    await app.waitUntil(() => !app.shows("id:priority-save"));
+    expect(puts.slice(2)).toEqual([{ fleet: { host_tags: { mini: ["ios", "gpu"] } } }, { fleet: { host_priority: { mini: 1 } } }]);
+  });
+
+  test("tags typed while another machine's save is under way are kept", async () => {
+    let release!: () => void;
+    const gate = { hold: new Promise<void>((r) => (release = r)) }, puts: any[] = [];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: tagHub(gate, puts) });
+    await openParallel(app);
+    await app.type("id:tags-mini", ", gpu");
+    await app.press("id:tags-mini-save");
+    await app.waitUntil(() => puts.length === 1);
+    await app.type("id:tags-box", ", docker");
+    await app.type("id:tags-mini", ", mac"); // even in the field being saved
+    release();
+    await app.waitFor("id:settings-toast-ok");
+    expect(app.value("id:tags-box")).toBe("bench, docker");
+    expect(app.value("id:tags-mini")).toBe("ios, gpu, mac");
+    expect(app.shows("id:tags-box-save")).toBe(true);
+  });
+
+  test("unsaved settings survive another tab and closing the window", async () => {
+    const puts: any[] = [];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: tagHub({}, puts) });
+    await openParallel(app);
+    await app.type("id:tags-mini", ", gpu");
+    await app.press("id:settings-tab-slack");
+    await app.type("id:slack-signature", "Sent by my assistant");
+    await app.press("id:settings-tab-commands");
+    await app.press("id:command-new");
+    await app.type("id:command-text", "Summarize today");
+    await app.press("id:settings-tab-parallel");
+    expect(app.value("id:tags-mini")).toBe("ios, gpu");
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:tags-mini"));
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.waitFor("id:tags-mini");
+    expect(app.value("id:tags-mini")).toBe("ios, gpu");
+    await app.press("id:settings-tab-slack");
+    expect(app.value("id:slack-signature")).toBe("Sent by my assistant");
+    await app.press("id:settings-tab-commands");
+    expect(app.value("id:command-text")).toBe("Summarize today");
+    expect(puts).toEqual([]);
+    // Discard puts the saved value back
+    await app.press("id:settings-tab-parallel");
+    await app.press("id:tags-mini-discard");
+    expect(app.value("id:tags-mini")).toBe("ios");
+  });
+
+  test("an edit put back by hand is not saved over a later change", async () => {
+    const puts: any[] = [];
+    const net = tagHub({}, puts) as any;
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: net });
+    await openParallel(app);
+    await app.press("id:priority-mini-inc");
+    await app.press("id:priority-mini-dec");
+    await app.waitUntil(() => !app.shows("id:priority-save"));
+    // another device sets it to 5; this app reads it the next time settings open
+    net[`PUT ${URL}/api/settings`]({ body: JSON.stringify({ fleet: { host_priority: { mini: 5 } } }) });
+    puts.length = 0;
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:tags-mini"));
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.waitUntil(() => app.value("id:priority-mini") === "5");
+    await app.press("id:priority-box-inc");
+    await app.press("id:priority-save");
+    await app.waitUntil(() => puts.length === 1);
+    expect(puts).toEqual([{ fleet: { host_priority: { box: 1 } } }]);
+  });
+
+  test("a refused save leaves an editor open with what was typed", async () => {
+    const gate: { fail?: boolean } = { fail: true }, puts: any[] = [];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: tagHub(gate, puts) });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-commands");
+    await app.press("id:command-new");
+    await app.type("id:command-name", "weekly");
+    await app.type("id:command-text", "Sum up the week");
+    await app.press("id:command-save");
+    await app.waitFor("id:command-note");
+    expect(app.value("id:command-text")).toBe("Sum up the week");
+    await app.press("id:settings-tab-mcp");
+    await app.press("id:mcp-new");
+    await app.type("id:mcp-name", "github");
+    await app.type("id:mcp-command", "npx server-github");
+    await app.press("id:mcp-save");
+    await app.waitFor("id:mcp-note");
+    expect(app.value("id:mcp-command")).toBe("npx server-github");
+    await app.keyboard.press("escape");
+    await app.press("id:settings-tab-slack");
+    await app.press("id:slack-channel-add");
+    await app.type("id:slack-channel-entry", "C0123ABCD");
+    await app.press("id:slack-channel-confirm");
+    await app.waitUntil(() => puts.length === 3);
+    await app.waitFor("id:settings-toast-failed");
+    expect(app.value("id:slack-channel-entry")).toBe("C0123ABCD");
+    gate.fail = false;
+    await app.press("id:slack-channel-confirm");
+    await app.waitUntil(() => !app.shows("id:slack-channel-editor"));
+    await app.type("id:slack-signature", "Mine");
+    gate.fail = true;
+    await app.press("id:slack-save");
+    await app.waitUntil(() => puts.length === 5);
+    await app.waitFor("id:settings-toast-failed");
+    expect(app.value("id:slack-signature")).toBe("Mine");
   });
 
   test("picks how long images are kept", async () => {
@@ -3811,6 +4013,18 @@ describe("commands", () => {
     await app.waitUntil(() => sent.length === 1);
     expect(sent[0]).toEqual({ entries: ["203.0.113.7", "192.220.47.149"], force: false });
     await app.waitUntil(() => app.count("id:allow-row-198.51.100.0/24") === 0);
+    // an edit left unsaved survives the window closing, and does not undo what another device added meanwhile
+    await app.press("id:allow-remove-192.220.47.149");
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:allow-add"));
+    live = [...live, "2001:db8::/64"];
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.waitFor("id:allow-row-2001:db8::/64");
+    await app.press("id:allow-save");
+    await app.waitUntil(() => sent.length === 2);
+    expect(sent[1].entries).toEqual(["203.0.113.7", "2001:db8::/64"]);
+    await app.waitUntil(() => !app.shows("id:allow-save"));
     // removing this device's own entry is refused by the server, and the reason stays on screen
     await app.press("id:allow-remove-203.0.113.7");
     await app.press("id:allow-save");

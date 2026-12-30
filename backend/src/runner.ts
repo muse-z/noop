@@ -3,8 +3,9 @@ import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
 import { prioritized } from "./priority";
 import { scoped } from "./scope";
 import { usesTaskTmp } from "./tasktmp";
-import { stallCheck, suspendedMs } from "./stall";
+import { quietLimitMinutes, stallCheck, suspendedMs } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
+import type { WaitReason } from "./waits";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
 import { homedir } from "node:os";
@@ -29,11 +30,14 @@ export type Result = {
   waiting_on?: string;
   wait_check?: string;
   wait_kind?: "human" | "ci" | "event";
+  wait_reason?: WaitReason;
   wait_until?: string;
   summary: string;
   question?: string;
   options?: string[];
   recommendation?: string;
+  /** What the card asks the owner to accept or to look at; backend/src/decisions.ts `cardLacks` checks the evidence. */
+  about?: string[];
   lessons?: string[];
   attachments?: string[];
   /** Ask for a place in the owner's Briefing (backend/src/briefing.ts); rationed per agent. */
@@ -76,6 +80,7 @@ const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACT
   "status": "done" | "needs_decision" | "failed" | "delegated" | "waiting",   // delegated = you split the work into followups and want to be woken up to consolidate when they finish; waiting = see below
   "waiting_on": "waiting only: what you wait for and how to check it, e.g. CI run https://github.com/o/r/actions/runs/123 (gh run view 123)",
   "wait_kind": "waiting only: human when it waits on a person (the owner merging, publishing, answering) — then it wakes only on an event, never on a timer; ci for machines (CI, deploys); event for days-long external events (a stable release, someone else merging) — wakes when wait_check changes, else once a day or at wait_until",
+  "wait_reason": "person" | "machine" | "ci" | "task" | "time",   // waiting only, required: what is missing. person = someone has to approve, answer, merge, review or release; machine = a host, device, simulator or bench slot that is off, locked or busy; ci = CI or a deploy; task = another Noop task's result; time = nothing outside, your own time ran out or a set time has to pass. For statistics: wait_kind still decides when you wake
   "wait_until": "event only, optional: ISO date the event is expected (e.g. the next release day); the latest fallback wake-up",
   "wait_minutes": 15,   // waiting only: latest time to wake you to check again (5-120)
   "wait_check": "waiting only: a quick read-only shell command whose exit code changes when the wait is over, e.g. gh pr checks 123 -R o/r (exits 8 while pending); the daemon runs it every few minutes and wakes you as soon as it changes",
@@ -83,7 +88,8 @@ const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACT
   "question": "needs_decision only: one short sentence (under 30 characters) naming what the PR or change does and what to decide, e.g. ${L("gpui-fast #97 (faster scrolling): take the new API?", "gpui-fast #97 滚动提速：收新接口吗？")}; the owner sees several cards in a row, so never a wording that would fit another card with only the number changed; name PRs/issues with their full URL in summary and options",
   "options": ["A: <recommended> — consequence", "B: ... — consequence"],
   "recommendation": "A",
-  "lessons": ["durable lesson for your own memory (optional)"],
+  "about": ["slower", "visible"],   // needs_decision only, leave out what does not apply. "slower": the card asks to accept a case that is slower or uses more memory; the summary then gives the peak memory and what main against main varies. "visible": the owner would see the difference on screen; attach the same scene before and after. A card that lacks these comes back to you once
+  "lessons": ["durable lesson for your own memory (optional): only if without it you would likely get it wrong next time, or it is needed often, or getting it wrong is costly; leave the field out otherwise"],
   "attachments": ["/abs/path/screenshot.png", "/abs/path/recording.mp4", "/abs/path/report.md"],   // optional: shown to the owner with the message; a long report goes as a .md file the owner opens in the chat, never as "see file"
   "attention": {"reason": "risk" | "milestone" | "blocker", "why": "one sentence"},   // optional, rare: see # Briefing below
   "channels": ["existing-slug", {"name": "New topic", "goal": "what it is for"}],   // see # Channels; [] when none fits
@@ -100,7 +106,7 @@ Only use needs_decision after doing all preparation that does not depend on the 
 When what you did makes an open card pointless (yours or another agent's: you closed, merged or replaced the PR it asks about), withdraw it so the owner does not answer it for nothing: \`noop withdraw D-0001 "<one-line reason in the owner's language>"\`. It approves nothing and wakes the task that asked.
 A verification gap another machine can close (macOS real window, iOS/Android emulator, Windows): add that check as a followup with its \`requires\` tag and a definition of done, and name the open check in one short clause of the summary.
 If this task is a followup of a task that is still open (source followup:<id>) and you find a code change is needed, do not open a parallel PR for the same change: check gh pr list --author @me for the parent's open PR, push to that branch or report the needed change in your summary; the parent may already be fixing it (T-13646: Noop #567 and #568 were the same commit from parent and followup).
-Never sit idle waiting on something slow (GitHub Actions/CI, a release, a review, a deploy): if the next step needs it, return "waiting" with waiting_on, wait_minutes and wait_check. If the PR's workflow runs are held for "Approve and run" (gh run list shows status waiting / action_required, gh pr checks shows nothing), CI will never start by itself: return wait_kind "human" and say in waiting_on that the owner must approve the run, with the PR link. Once the PR this task exists for is merged, the task is done: never return waiting for extra verification and never add post-merge verification followups (screenshots, device checks, re-measurements of a merged PR); name any unverified part in the summary and return done.
+Never sit idle waiting on something slow (GitHub Actions/CI, a release, a review, a deploy): if the next step needs it, return "waiting" with waiting_on, wait_reason, wait_minutes and wait_check. If the PR's workflow runs are held for "Approve and run" (gh run list shows status waiting / action_required, gh pr checks shows nothing), CI will never start by itself: return wait_kind "human" with wait_reason "person" and say in waiting_on that the owner must approve the run, with the PR link. Once the PR this task exists for is merged, the task is done: never return waiting for extra verification and never add post-merge verification followups (screenshots, device checks, re-measurements of a merged PR); name any unverified part in the summary and return done.
 The run ends as soon as your own turn ends with none of your own background tasks left: a sub-agent's background commands do not keep it alive and are killed then (T-14139 lost a whole review this way). Have sub-agents run builds and tests in the foreground and report only once they have the result, and never end a turn "waiting for" a sub-agent's background command without the json block.
 Before returning "waiting", do every part of the task that does not depend on the condition (other platforms, docs, tests, screenshots, the next PR): implement and let CI verify rather than wait for a host. Waiting on another PR to merge is not a reason to stop: build on its branch or merge it locally, and note the dependency.
 The machine then runs other work and wakes you later with your notes; check the condition first, then continue from where you left off.
@@ -359,7 +365,6 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
-  const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
   // before the spawn: a throw after it would leave the agent running with no timeout, stall watch or drained pipes
   mkdirSync(P("logs", "runs"), { recursive: true });
@@ -390,6 +395,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   const json = cmd.includes("stream-json") || codexJson;
   const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, extraEnv.CODEX_HOME), plan: undefined as PlanItem[] | undefined };
   const inFlight = new Map<string, string>(); // tool_use id → tool name, until its result comes back
+  let background = 0; // commands and sub-agents Claude left running in the background: each event carries the full list
   let resultText: string | undefined, assistantText = "", turnErrors = "", seenTurnError = "";
   let promptBlocked = false;
   const touch = () => {
@@ -423,6 +429,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
       return line;
     }
     if (e.type === "system" && e.subtype === "init" && e.model) act.model = String(e.model);
+    if (e.type === "system" && e.subtype === "background_tasks_changed" && Array.isArray(e.tasks)) background = e.tasks.length;
     if (e.type === "assistant") {
       if (e.message?.model && !e.parent_tool_use_id) act.model = String(e.message.model);
       for (const c of e.message?.content ?? []) {
@@ -474,7 +481,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
     return all;
   };
 
-  let stalled = false, timedOut = false;
+  let stalled = 0, timedOut = false; // stalled: the quiet minutes it was stopped after
   // A work deadline is a checkpoint signal, not a quiet-process stall: the caller gets the reserved recovery window.
   // time spent paused by a measurement, or asleep with the host, is not the agent's: the deadline moves out by it
   const startedAt = Date.now();
@@ -503,9 +510,10 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
     const lease = leaseHeld();
     if (lease) sleepState.lastActivity = Date.now(); // a measurement holds the host (backend/src/bench.ts): quiet is expected
     if (lease?.paused.includes(proc.pid)) pausedMs += 30_000; // only time this agent was actually stopped moves its deadline
-    const quiet = stallCheck(sleepState, Date.now(), 30_000, stallMs);
+    const limit = quietLimitMinutes(cfg.clis, background);
+    const quiet = stallCheck(sleepState, Date.now(), 30_000, limit * 60_000);
     act.at = sleepState.lastActivity;
-    if (!slow && quiet) { stalled = true; proc.kill(); }
+    if (!slow && quiet) { stalled = limit; proc.kill(); }
   }, 30_000);
   const [raw, err] = await Promise.all([read(proc.stdout, json, true), read(proc.stderr, false)]);
   const code = await proc.exited;
@@ -521,7 +529,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
     : response;
   const out = json ? text + turnErrors : raw;
   if (timedOut) return `${out}${RUN_LIMIT} hit the ${Math.round(timeoutMs / 60_000)}-minute work limit${act.step ? `; last step: ${act.step}` : ""}`;
-  if (stalled) return `${out}${STALLED} no output for ${Math.round(stallMs / 60_000)} minutes${act.step ? `; last step: ${act.step}` : ""}`;
+  if (stalled) return `${out}${STALLED} no output for ${Math.round(stalled)} minutes${act.step ? `; last step: ${act.step}` : ""}`;
   // A provider occasionally answers with an empty completion (no text, no tool call, exit 0) and Claude Code's own
   // "no visible output" retry gets nothing either. That is a flake of the tool chain, not the task failing: rerun the
   // same prompt once, and never hand the empty run back to the caller as the task's result.

@@ -61,7 +61,7 @@ export async function runBounded(cmd: string[], ms: number, cwd?: string): Promi
   try { return await Promise.race([ended, late]); } finally { clearTimeout(timer); }
 }
 
-async function defaultGh(args: string[]): Promise<{ code: number; out: string; err: string }> {
+export async function defaultGh(args: string[]): Promise<{ code: number; out: string; err: string }> {
   if (!Bun.which("gh")) return { code: 127, out: "", err: "gh CLI not found" };
   return runBounded(["gh", ...args], args[0] === "repo" ? 15 * 60_000 : 2 * 60_000);
 }
@@ -201,6 +201,11 @@ export function ledgerPath(repo: string, number: number): string {
   return P("reviews", `${repo.replace("/", "__")}#${number}.md`);
 }
 
+function readLedgerFile(repo: string, number: number): string | null {
+  const fp = ledgerPath(repo, number);
+  return existsSync(fp) ? readFileSync(fp, "utf8") : null;
+}
+
 function shaMatches(recorded: string | undefined, current: string): boolean {
   if (!recorded || !current) return false;
   const a = recorded.toLowerCase(), b = current.toLowerCase();
@@ -212,7 +217,7 @@ const NO_API_RE = new RegExp([
   String.raw`\b(?:no|without)\s+(?:(?:any|new|added|other|further|additional|app-facing)\s+)*(?:[\w-]+\s*\/\s*)*(?:public\s+api|api|pub\s+(?:name|item)s?)\b`,
   String.raw`\bapi\b[^\n:：]{0,24}[:：]\s*\**\s*(?:none\b(?!\s+of)|no(?=\s*(?:$|[\n.,;(—-]|changes?\b|new\b|additions?\b))|n\/a|unchanged|无|没有)`,
   String.raw`\bapi\s+(?:is\s+|stays\s+)?unchanged\b|\bapi\s+does\s+not\s+change\b`,
-  String.raw`(?:无|没有|未)(?:新增|新的|变更|改动|改变|增加|引入|涉及|任何|公开|对外|public|[\s/、或])*api`,
+  String.raw`(?:无|没有|未)(?:新增|新的|新|变更|改动|改变|增加|引入|涉及|任何|公开|对外|public|[\s/、或])*api`,
   String.raw`不(?:涉及|改变|影响)(?:任何|公开|对外|public|\s)*api`,
   String.raw`api\s*(?:不变|没变|没有变|无变|未变)`,
 ].join("|"), "i");
@@ -302,11 +307,18 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
     const saysApi = (l: string) => API_CHANGE_RE.test(l);
     const saysSlower = (l: string) => PERF_REGRESSION_RE.test(l.replace(PERF_HARMLESS_RE, ""));
     const shown = (l?: string) => l?.replace(/^-\s*/, "").trim().slice(0, 140);
-    if (!NO_API_RE.test(latest.raw) && [heading, ...lines].some(saysApi)) {
+    const fixed = lines.some((l) => l.startsWith("- check: ")); // written by `noop pr review`: fixed lines, no guessing from words
+    if (fixed) {
+      const api = lines.find((l) => l.startsWith("- Public API: ")), lost = lines.find((l) => /^- perf: .* · slower\b/.test(l));
+      if (api) { risks.apiChange = true; risks.apiSummary = shown(api); }
+      if (lost) { risks.perfRegression = true; risks.perfSummary = shown(lost); }
+      latest.raw = `${heading}\n${api ?? "- api: none"}`; // all that `detectBodyRisks` may read out of it
+    }
+    if (!fixed && !NO_API_RE.test(latest.raw) && [heading, ...lines].some(saysApi)) {
       risks.apiChange = true;
       risks.apiSummary = shown(lines.find(saysApi));
     }
-    if (!PERF_CLEAN_RE.test(latest.raw) && [heading, ...lines].some(saysSlower)) {
+    if (!fixed && !PERF_CLEAN_RE.test(latest.raw) && [heading, ...lines].some(saysSlower)) {
       risks.perfRegression = true;
       risks.perfSummary = shown(lines.find(saysSlower));
     }
@@ -319,17 +331,50 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
   return { entry, rounds, reportPaths: [...reportPaths], risks, unreviewedHead, latestText };
 }
 
-/** Also inspect PR body for explicit `## Public API` sections or slower perf rows when ledger didn't explicitly clear them. */
+/** Text of the `## Public API` section of a PR description, up to the next heading of its level or above, "" without one. */
+export function apiSectionOf(body: string): string {
+  const text = body.replace(/\r/g, "").replace(/<!--[\s\S]*?-->/g, "").replace(/^```[\s\S]*?^```/gm, (code) => code.replace(/^#/gm, " #"));
+  const heading = text.match(/^(#{1,3})\s*Public API[^\n]*\n/im);
+  if (!heading) return "";
+  const rest = text.slice(heading.index! + heading[0].length);
+  const end = rest.search(new RegExp(`^#{1,${heading[1].length}}\\s`, "m"));
+  return (end < 0 ? rest : rest.slice(0, end)).trim();
+}
+const saysSomething = (text: string) => /[\p{L}\p{N}]/u.test(text);
+/**
+ * What a section says: the text before its first subheading, or without one the text under each ("### Rust", "### TSX").
+ * A subheading with nothing under it counts when it is itself a name: "### `Tree::on_press`", not "### `gpui-base`".
+ */
+function statementsOf(section: string): string[] {
+  const [intro, ...groups] = section.split(/^(?=#{2,6}\s)/m);
+  if (saysSomething(intro) && !/^#{2,6}\s/.test(intro)) return [intro];
+  return (/^#{2,6}\s/.test(intro) ? [intro, ...groups] : groups).flatMap((group) => {
+    const [heading, ...lines] = group.split("\n"), text = lines.join("\n");
+    return saysSomething(text) ? [text] : /`[^`]*(?:::|[(<.A-Z])[^`]*`/.test(heading) ? [heading.replace(/^#+\s*/, "")] : [];
+  });
+}
+/**
+ * The section opens with "None" or the like, and names nothing hidden after it: "None for apps. `x` is new and hidden from the docs".
+ * One that goes straight into headings ("### Rust", "### TSX") changes nothing only when that holds under each of them.
+ */
+export function changesNothing(section: string): boolean {
+  if (/doc\(hidden\)|hidden from the docs/i.test(section)) return false;
+  return statementsOf(section).every((text) => {
+    const first = text.trim().split("\n")[0].replace(/^[-*_`\s]+/, "").trim();
+    return NO_API_RE.test(first) || /^(?:none(?:\b|_)(?!\s+of)|n\/a|not applicable|unchanged|no(?:\s+(?:new\s+(?:public\s+)?names?|changes?))?\W*$|无|没有)/i.test(first);
+  });
+}
+
+/** Also flag a `## Public API` section of the PR body that lists a change, unless the review says there is none. */
 export function detectBodyRisks(body: string, base: PrRiskFlags, ledgerText = ""): PrRiskFlags {
   const risks: PrRiskFlags = { ...base };
-  const ledgerClearsApi = NO_API_RE.test(ledgerText);
-  if (!risks.apiChange && !ledgerClearsApi) {
-    const apiSec = body.match(/^#{1,3}\s*Public API[^\n]*\n([\s\S]*?)(?=^#{1,3}\s|$)/im)?.[1]?.trim() ?? "";
-    const first = apiSec.split("\n")[0].replace(/^[-*]\s*/, "").trim();
-    if (first && !NO_API_RE.test(first) && !/^\**(?:none\b(?!\s+of)|n\/a|unchanged|no(?:\s+(?:new\s+names?|changes?))?\W*$|无|没有)/i.test(first)) {
-      risks.apiChange = true;
-      risks.apiSummary = first.slice(0, 140);
-    }
+  const section = apiSectionOf(body);
+  // the first line that says something: no subheading, empty bullet, table rule, code fence, or "None" of an earlier group
+  const said = statementsOf(section);
+  const first = (said.find((text) => !changesNothing(text)) ?? said[0])?.split("\n").find((l) => saysSomething(l) && !/^\s*```/.test(l));
+  if (!risks.apiChange && first && !changesNothing(section) && !NO_API_RE.test(ledgerText)) {
+    risks.apiChange = true;
+    risks.apiSummary = first.replace(/^\s*[-*]\s+/, "").trim().slice(0, 140);
   }
   return risks;
 }
@@ -729,16 +774,10 @@ export function normalizePrNode(
   const labels = (node.labels?.nodes ?? []).map((l: any) => String(l?.name ?? "")).filter(Boolean);
 
   const relLedger = `reviews/${repo.replace("/", "__")}#${number}.md`;
-  const ledgerRaw = opts.readLedger
-    ? opts.readLedger(repo, number)
-    : (() => {
-        const fp = ledgerPath(repo, number);
-        return existsSync(fp) ? readFileSync(fp, "utf8") : null;
-      })();
-  const parsedLedger = ledgerRaw
-    ? parseReviewLedger(ledgerRaw, headSha)
-    : { rounds: [], reportPaths: [], risks: { apiChange: false, perfRegression: false } };
-  const risks = detectBodyRisks(body, parsedLedger.risks, parsedLedger.latestText);
+  const ledgerRaw = (opts.readLedger ?? readLedgerFile)(repo, number);
+  const parsedLedger = parseReviewLedger(ledgerRaw ?? "", headSha);
+  // from the whole text: the section can stand below the part that is kept
+  const risks = detectBodyRisks(String(node.body ?? ""), parsedLedger.risks, parsedLedger.latestText);
 
   const resolved = resolveReviewStatus({
     author,
@@ -1000,7 +1039,8 @@ function trackRateLimit(rl: any): { remaining: number; resetAt?: string } | unde
 }
 
 function applyDetailNode(item: PrItem, detailNode: any): PrItem {
-  const body = String(detailNode.body ?? item.body ?? "").slice(0, 16000);
+  const fullBody = String(detailNode.body ?? item.body ?? "");
+  const body = fullBody.slice(0, 16000);
   const commitNode = detailNode.commits?.nodes?.[0]?.commit;
   const ci = commitNode?.statusCheckRollup ? normalizeCi(commitNode.statusCheckRollup) : item.ci;
   const unresolvedThreads = detailNode.reviewThreads?.nodes
@@ -1008,7 +1048,9 @@ function applyDetailNode(item: PrItem, detailNode: any): PrItem {
     : item.unresolvedThreads;
   const latestReview = pickLatestReview(detailNode) ?? item.latestReview;
   const discussions = collectDiscussions(detailNode);
-  const risks = detectBodyRisks(body, item.risks);
+  // from the ledger again: `item.risks` already holds what the listed text said, and not whether the review cleared it
+  const ledger = parseReviewLedger(readLedgerFile(item.repo, item.number) ?? "", item.headSha);
+  const risks = detectBodyRisks(fullBody, ledger.risks, ledger.latestText);
   const mRaw = String(detailNode.mergeable ?? "").toUpperCase();
   const mergeable: PrItem["mergeable"] = mRaw === "MERGEABLE" || mRaw === "CONFLICTING" ? mRaw : item.mergeable;
   return {
@@ -1189,7 +1231,6 @@ export async function refreshPrSnapshot(cfg = loadConfig(), opts: { force?: bool
                   latestReview: prev.latestReview,
                   unresolvedThreads: prev.unresolvedThreads,
                   ci: prev.ci.checks.length ? prev.ci : item.ci,
-                  risks: detectBodyRisks(item.body || prev.body, item.risks),
                   detailFetchedAt: prev.detailFetchedAt,
                 }
               : prev
@@ -1417,7 +1458,7 @@ function mergeTask(id: string): { state: "open" | "done" | "canceled" | "failed"
 
 /** Where the commits of a PR are compared: the owner's checkout, else a clone without file contents kept for this only.
  *  null when neither is there; asked again at the next try. */
-async function compareCheckout(repo: string, cfg: Cfg): Promise<string | null> {
+export async function compareCheckout(repo: string, cfg: Cfg): Promise<string | null> {
   const own = localCheckout(repo, cfg);
   if (existsSync(join(own, ".git"))) return own;
   const dir = join(workspaceRoot(cfg), "pr-compare", repo.replace("/", "-"));
@@ -1984,7 +2025,7 @@ ${preflightSection}
 4. Run targeted build + tests for the affected crates/modules, then push normally to \`${headRepo}\` branch \`${headRef || "<head>"}\` and leave one short signed comment listing the resolved files.
 5. ${autoMerge
   ? `The owner has asked to merge ${prId}; Noop merges it as soon as you hand over the commit. DO NOT merge it yourself and do not wait for CI. Put adjustments the merge needs into the merge commit itself (amend it before pushing): any other commit stops the merge. Return \`done\` with \`merge-head: <full 40-character SHA you pushed>\` at the end of the summary's first line (if the branch needed no change, its current head). Leave it out if the PR should not be merged, and say why. If \`${baseRef}\` moves on meanwhile, Noop deals with it.`
-  : `After pushing, DO NOT finish yet: return \`waiting\` with \`wait_kind: "event"\` and a zero-token \`wait_check\` (\`gh pr view ${number} -R ${repo} --json state,mergeable\`) so this task automatically re-merges \`${baseRef}\` if another conflict appears before merge, and exits cleanly once the PR is MERGED or CLOSED.`}
+  : `After pushing, DO NOT finish yet: return \`waiting\` with \`wait_kind: "event"\`, \`wait_reason: "person"\` and a zero-token \`wait_check\` (\`gh pr view ${number} -R ${repo} --json state,mergeable\`) so this task automatically re-merges \`${baseRef}\` if another conflict appears before merge, and exits cleanly once the PR is MERGED or CLOSED.`}
 6. If a conflict requires a product or public API decision, stop and ask via \`needs_decision\`.${note ? `\n\n## Owner note\n${note}` : ""}`;
   } else if (action === "followup_stale") {
     const ledgerNote = cached?.ledger?.summary ? `\n## Latest review ledger (${cached.ledger.date})\n${cached.ledger.summary}\n` : "";
