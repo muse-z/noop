@@ -14,6 +14,7 @@ import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision,
 import { notify, openDecisionIds, pollReplies } from "./notify";
 import { type Brief, briefFor } from "./briefing";
 import { startScopes } from "./scope";
+import { describeLeftovers, reapLeftovers, taskClosed, taskMarkEnv } from "./leftovers";
 import { reapTaskTmp, taskTmpEnv } from "./tasktmp";
 import { KILLED, RUN_LIMIT, STALLED, type Result, agentProcs, ask, buildPrompt, parseResult, quickAsk, runAgent, runLimits, startModel } from "./runner";
 import { loadedRules, maybeCompactMemory, writeRules } from "./rules";
@@ -282,7 +283,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     };
     if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // the owner cancelled it while its attachments came down
     out = await runAgent(cli, buildPrompt({ ...promptMeta, gate_override: meta.gate_override }, promptBody, cfg, b.note, limits, undefined, rules()), cwd, workCfg, log, !!meta.gate_override,
-      { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent });
+      { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), ...taskMarkEnv(meta.id), NOOP_AGENT: agent });
     if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // the owner cancelled it while it ran
     if (out.includes(RUN_LIMIT)) {
       const partial = parseResult(out.slice(0, out.indexOf(RUN_LIMIT)));
@@ -317,7 +318,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
           hardAt: new Date(hardAt).toISOString(),
         };
         const checkpointOut = await runAgent(cli, buildPrompt({ ...promptMeta, gate_override: meta.gate_override }, checkpointBody, checkpointCfg, b.note, checkpointLimits, undefined, rules()),
-          cwd, checkpointCfg, checkpointLog, !!meta.gate_override, { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent });
+          cwd, checkpointCfg, checkpointLog, !!meta.gate_override, { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), ...taskMarkEnv(meta.id), NOOP_AGENT: agent });
         if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; }
         const checkpoint = parseResult(checkpointOut);
         if (checkpoint.status !== "failed" && (checkpoint.status !== "waiting" || checkpoint.wait_check || checkpoint.move_to)) {
@@ -443,12 +444,13 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   } else if (res.status === "waiting") { // parked: the slot is free until the wait is over
     // a refused move waits on nothing outside: it wakes on the short timer to try another way, whatever kind it named
     if (move) res = { ...res, wait_check: undefined };
-    const w = waitMeta(move ? { wait_kind: "ci" } : res);
-    const wakes = Number(meta.wakes ?? 0);
     const waitBase = await parkedWaitBase(res.wait_check || undefined, undefined, meta.id);
+    const w = waitMeta(move ? { wait_kind: "ci" } : res, undefined, waitBase);
+    const check = w.resumes ? undefined : res.wait_check || undefined;
+    const wakes = wakesAfterRun(meta, res);
     // the owner's approval covers the whole task: a wait for CI before the approved merge must not revoke it
     writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, gate_override: meta.gate_override, waiting_since: meta.waiting_since || now(), parked_at: now(), wake_at: w.wake_at, wait_kind: w.kind, wait_reason: waitReason(res), wakes: wakes ? String(wakes) : undefined,
-      waiting_on: res.waiting_on ?? "", wait_check: res.wait_check || undefined, wait_check_base: waitBase, wait_note: res.summary?.trim() || meta.wait_note },
+      waiting_on: res.waiting_on ?? "", wait_check: check, wait_check_base: check && waitBase, wait_note: res.summary?.trim() || meta.wait_note },
       body + runNote + `\n**Waiting on:** ${res.waiting_on ?? "?"} (${w.kind === "human" ? "wakes on the owner's answer or an event" : `check again ${w.wake_at}`})\n` + (move && "refused" in move ? `**Not moved:** ${move.refused}\n` : ""));
     // a stage finished before the wait: bring it to the main chat like a result, once per new summary (a recheck with nothing new stays quiet)
     if (waitProgressIsNew(answers ? { ...meta, wait_note: undefined } : meta, res)) {
@@ -507,6 +509,15 @@ export function waitProgressIsNew(meta: Record<string, string | undefined>, res:
   // the note went through the task's front matter, which keeps no line breaks
   const flat = (t: string) => t.replace(/\s+/g, " ").trim();
   return flat(s) !== flat(meta.wait_note ?? "");
+}
+
+/** A run this long did real work; one that only looked and parked again is over in a few minutes. */
+const WORKED_MIN = 20;
+/** The wake-ups without progress a task parks with. A task that goes on because its time was over wakes by the clock every
+ *  time, so a run that worked and has something new to report starts the count over; otherwise long work would end as blocked. */
+export function wakesAfterRun(meta: Record<string, string | undefined>, res: Result, now = Date.now()): number {
+  const worked = waitReason(res) === "time" && now - Date.parse(meta.started ?? "") >= WORKED_MIN * 60_000 && waitProgressIsNew(meta, res);
+  return worked ? 0 : Number(meta.wakes ?? 0);
 }
 
 export function checkpointFallback(id: string, log: string, resumeAt = Date.now() + 5 * 60_000): Result {
@@ -1000,7 +1011,8 @@ export function wakeParents(host: string, ready = new Set<string>()) {
       if (meta.wake_at && Date.parse(meta.wake_at) > Date.now() && !ready.has(meta.id)) continue;
       // A CI wait with a wait_check is watched by the daemon for free; waking an agent only to see "still pending" burns a
       // slot and a wake. Until its check changes, the timer is just a fallback (CHECKED_FALLBACK_MIN after parking).
-      if (!ready.has(meta.id) && meta.wait_check && meta.wait_kind !== "human") {
+      const setTime = meta.wait_reason === "time" && meta.wait_kind === "event"; // it named the time to go on (waitMeta)
+      if (!ready.has(meta.id) && meta.wait_check && meta.wait_kind !== "human" && !setTime) {
         const fallback = (Date.parse(meta.parked_at || meta.waiting_since || "") || 0) + CHECKED_FALLBACK_MIN * 60_000;
         if (fallback > Date.now()) { writeDoc(p, { ...meta, wake_at: new Date(fallback).toISOString() }, body); continue; }
       }
@@ -1013,8 +1025,8 @@ export function wakeParents(host: string, ready = new Set<string>()) {
         journal(host, L(`⏰ ${meta.id} retired: ${newer} waits on the same ${meta.waiting_on}`, `⏰ ${meta.id} 已退役：${newer} 在等同一件事 ${meta.waiting_on}`));
         continue;
       }
-      // Only wakes in a row without progress count toward parking it as blocked; a changed wait_check is progress and starts over.
-      const wakes = ready.has(meta.id) ? 0 : Number(meta.wakes ?? 0) + 1;
+      // Only wakes in a row without progress count toward parking it as blocked; a changed wait_check or a set time that came is progress and starts over.
+      const wakes = ready.has(meta.id) || setTime ? 0 : Number(meta.wakes ?? 0) + 1;
       if (tooManyWakes(wakes)) { // cycling without progress: stop waking it, tell the owner once what blocks it
         writeDoc(P("tasks", "blocked", `${meta.id}.md`), { ...meta, wake_at: undefined, wakes: String(wakes), status: "blocked", stuck_notified: "yes" },
           `${body}\nBlocked after ${wakes} wake-ups, still waiting on: ${meta.waiting_on ?? "?"}\n`);
@@ -1057,10 +1069,12 @@ const waitChecks = new Map<string, { cmd: string; next: number; n: number }>();
 /** The host that parked a wait (it ran there), from the host_caps it recorded. */
 export const waitHost = (meta: Record<string, string | undefined>) => (meta.host_caps ?? "").split(",").find((c) => c.startsWith("host:"))?.slice(5);
 /** Which host runs a wait's check: the host that parked it always does (its local paths, Xcode, files only exist there);
- * the primary runs every other check it can run itself. A non-primary host marks its finished waits wait_ready for the primary. */
+ * the primary runs every other check it can run itself, except one that names another host's work or temp folder: those
+ * are never synced, and a missing script or log exits like a changed check (`python gone.py` is 2, T-18154). A non-primary host marks its finished waits wait_ready for the primary. */
 export function runsCheckHere(meta: Record<string, string | undefined>, host?: string, primary = true, primaryOs = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux"): boolean {
   const owner = waitHost(meta);
   if (host && owner === host) return true;
+  if (host && owner && /\.(?:noop|agent-hub)\/work\/|\$\{?TMPDIR\b|\/tmp\//.test(meta.wait_check ?? "")) return false;
   return primary && !checkUnrunnable(meta.wait_check, primaryOs);
 }
 /** Non-primary hosts hand a finished wait to the primary through the synced task file. */
@@ -1289,7 +1303,11 @@ export async function tick(cfg: Cfg, background = false) {
     .filter((m) => m.claimed_by === host && m.repo).map((m) => resolve(m.repo.replace(/^~/, homedir()))));
   await ensureDisk(cfg, host, busyRepos, (t) => notify(t, cfg));
   const open = openTaskIds();
-  void reapTaskTmp((id) => open.has(id) || runningIds.has(id)); // a run being parked is in no folder for a moment
+  const inUse = (id: string) => open.has(id) || runningIds.has(id); // a run being parked is in no folder for a moment
+  void reapTaskTmp(inUse);
+  void reapLeftovers((id) => !inUse(id) && taskClosed(id)).then((ended) => {
+    if (ended.length) journal(host, `🧹 ended ${ended.length} processes that closed tasks left running (${describeLeftovers(ended)})`);
+  });
   // shared Claude keys decide which accounts the picker sees; a 15-minute-old set is fine for picking (processTask
   // refreshes it before running), so an idle tick costs no extra request
   const queuedNow = list(P("tasks", "inbox"), /^T-.*\.md$/).length;
